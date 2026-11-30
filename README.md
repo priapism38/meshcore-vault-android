@@ -8,6 +8,12 @@ MeshCore Vault for Android is an independent fork of [MeshCore Hardened by thatS
 
 The Android changes live on [`hardening/android-session-stabilization`](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization). The code on `main` is the upstream baseline. The overview and release links below describe the original project.
 
+### How we follow MeshCore updates
+
+The [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) runs weekly and can also be started before a release. It compares [MeshCore Hardened](https://github.com/thatSFguy/meshcore-mobile-app) with the Android revision and release we last reviewed. It also checks [official MeshCore companion firmware releases](https://github.com/meshcore-dev/MeshCore/releases) for changes that might affect how the phone talks to a radio.
+
+We review Android fixes on a hardening branch, run the shared and Android tests, and check vault behavior on emulators before listing a tested update in the [fork changelog](FORK_CHANGELOG.md). Firmware releases prompt a compatibility review. For example, companion firmware 1.18.0 added a command line for companion radios. Support for that feature is a separate development decision.
+
 ## Upstream project: MeshCore Hardened (MCH)
 
 *An independent, open-source [MeshCore](https://meshcore.co.uk/) client for Android. Text people
