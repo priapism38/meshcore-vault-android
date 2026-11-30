@@ -2,6 +2,10 @@
 
 These entries track changes made in this fork. Development checkpoints use commit IDs; a numbered Android release will have its own version, date, and [GitHub release notes](https://github.com/priapism38/meshcore-vault-android/releases). For changes inherited from MeshCore Hardened, see the [upstream changelog at the fork point](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0/CHANGELOG.md).
 
+## 2026-11-30 — Empty values in the Android secret vault
+
+The secret vault could encrypt an empty value and then reject its own 29-byte record as too short. It now accepts that exact length and verifies the authentication tag before returning the empty value. The regression test also checks that a truncated record and a modified tag are rejected. [Fix and test](https://github.com/priapism38/meshcore-vault-android/commit/ccd255d8d2cd686e3c4cad8efaa5c94e66904c21)
+
 ## 2026-11-30 — Repeater recovery and cancellable sign-in
 
 Development checkpoint [`be71dd6`](https://github.com/priapism38/meshcore-vault-android/commit/be71dd6cc129beb145172186a5e7db32bc461dac) integrates [MeshCore Hardened Android 0.11.7](https://github.com/thatSFguy/meshcore-mobile-app/releases/tag/android-v0.11.7).
