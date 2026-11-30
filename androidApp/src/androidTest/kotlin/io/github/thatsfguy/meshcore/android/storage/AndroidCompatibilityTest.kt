@@ -106,25 +106,35 @@ class AndroidCompatibilityTest {
             assertFalse(DatabaseKey.hasWrapper(Preferences(context)))
             SIDECARS.forEach { assertFalse(File(context.getDatabasePath(DB_NAME).path + it).exists()) }
             record("firstLaunch failClosed=true noDatabase=true noWrapper=true")
-            File(context.filesDir, FRESH_RETRY_EVIDENCE).writeText("blocked-without-storage")
+            File(context.filesDir, FRESH_RETRY_EVIDENCE).writeText(fileEvidence(blockedFreshFiles()))
         }
     }
 
     /** Host retains the failed fresh launch's sandbox and adds a PIN between processes. */
     @Test fun retryFirstLaunchAfterHostAddsPin() = runBlocking {
         assertTrue("Host must add and unlock a PIN before this phase", AndroidDatabaseDeviceLock(context).secure)
-        assertEquals("Run the no-PIN fresh launch first without clearing its data", "blocked-without-storage",
-            File(context.filesDir, FRESH_RETRY_EVIDENCE).readText())
-        requireFreshStorage()
+        val before = blockedFreshFiles()
+        assertEquals("Preserve the first launch's creation intent across PIN setup",
+            File(context.filesDir, FRESH_RETRY_EVIDENCE).readText(), fileEvidence(before))
         launchAndCheck { database ->
             assertTrue(texts(database).isEmpty())
             database.messages().insert(message("fresh launch persisted history"))
             assertEquals(listOf("fresh launch persisted history"), texts(database))
         }
         if (policy.failure != null) {
-            assertTrue(databaseFiles().isEmpty())
+            assertFilesEqual(before)
             assertFalse(DatabaseKey.hasWrapper(Preferences(context)))
         }
+    }
+
+    /** A failed fresh open writes only its durable resume marker, before requesting a key. */
+    private fun blockedFreshFiles(): Map<String, ByteArray> {
+        val files = databaseFiles()
+        val intent = "$DB_NAME.initial-creation/intent"
+        assertEquals("Only the initial creation intent may exist", setOf(intent), files.keys)
+        assertArrayEquals("Unexpected creation intent", "meshcore-initial-creation-v1".encodeToByteArray(), files.getValue(intent))
+        assertFalse(DatabaseKey.hasWrapper(Preferences(context)))
+        return files
     }
 
     @Test fun prepareHostCredentialTransition() = runBlocking {
