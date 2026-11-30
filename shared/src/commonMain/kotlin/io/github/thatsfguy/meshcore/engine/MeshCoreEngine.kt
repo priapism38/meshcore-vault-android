@@ -48,6 +48,9 @@ import io.github.thatsfguy.meshcore.util.hexPadded
 import io.github.thatsfguy.meshcore.util.toHex
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel as CoroutineChannel
@@ -280,6 +283,7 @@ class MeshCoreEngine(
     private val nowSeconds: () -> Long,
     private val appName: String = "MeshCoreHardened",
     private val log: (String) -> Unit = {},
+    private val sessionActive: () -> Boolean = { true },
 ) {
     private val _state = MutableStateFlow(EngineState.Detached)
     val state: StateFlow<EngineState> = _state.asStateFlow()
@@ -448,6 +452,7 @@ class MeshCoreEngine(
      * (re)handshakes whenever the transport reports Connected.
      */
     fun attach(t: Transport) {
+        if (!sessionActive()) throw CancellationException("Storage session closed")
         detach()
         transport = t
         _plaintextLink.value = t.isPlaintextLink
@@ -460,6 +465,8 @@ class MeshCoreEngine(
                 // platform crypto stub) is logged and dropped, not
                 // propagated out of the collector.
                 try {
+                    if (!sessionActive()) return@collect
+                    currentCoroutineContext().ensureActive()
                     logFrame("RX", incoming.frame)
                     val event = ResponseParser.parse(incoming.frame) ?: return@collect
                     if (!_events.tryEmit(event)) log("Diagnostics event dropped (buffer full)")
@@ -569,6 +576,8 @@ class MeshCoreEngine(
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         predicate: (DeviceEvent) -> Boolean,
     ): DeviceEvent? = commandMutex.withLock {
+        currentCoroutineContext().ensureActive()
+        if (!sessionActive()) throw CancellationException("Storage session closed")
         val t = transport ?: return null
         coroutineScope {
             // Subscribe BEFORE sending (UNDISPATCHED) — otherwise a fast
@@ -580,6 +589,8 @@ class MeshCoreEngine(
                 }
             }
             logFrame("TX", frame)
+            currentCoroutineContext().ensureActive()
+            if (!sessionActive()) throw CancellationException("Storage session closed")
             t.send(frame)
             waiter.await()
         }
@@ -588,6 +599,8 @@ class MeshCoreEngine(
     /** Fire-and-forget send (no response expected / caller listens itself). */
     private suspend fun sendOnly(frame: ByteArray) {
         commandMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            if (!sessionActive()) throw CancellationException("Storage session closed")
             logFrame("TX", frame)
             transport?.send(frame)
         }
@@ -1297,6 +1310,7 @@ class MeshCoreEngine(
     private var channelsEverSynced = false
 
     private fun drainMessageQueue() {
+        if (!sessionActive()) return
         if (drainingQueue) return
         drainingQueue = true
         scope.launch {

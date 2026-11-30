@@ -22,14 +22,15 @@ import io.github.thatsfguy.meshcore.presentation.Inbox
 import io.github.thatsfguy.meshcore.protocol.MessageNotice
 import io.github.thatsfguy.meshcore.android.MainActivity
 import io.github.thatsfguy.meshcore.android.R
-import io.github.thatsfguy.meshcore.android.StorageReadiness
+import io.github.thatsfguy.meshcore.android.AndroidStorage
+import io.github.thatsfguy.meshcore.android.StorageOpenState
+import io.github.thatsfguy.meshcore.android.StorageSession
 import io.github.thatsfguy.meshcore.android.storage.DiagnosticsLog
 import io.github.thatsfguy.meshcore.android.storage.KeystoreSecretVault
 import io.github.thatsfguy.meshcore.android.storage.MeshCoreDatabase
 import io.github.thatsfguy.meshcore.android.storage.MessageRepository
 import io.github.thatsfguy.meshcore.android.storage.Preferences
 import io.github.thatsfguy.meshcore.android.storage.SecretsRepository
-import io.github.thatsfguy.meshcore.android.storage.StorageUnavailableException
 import io.github.thatsfguy.meshcore.engine.EngineState
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.platform.BleTransport
@@ -48,9 +49,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -78,7 +83,13 @@ class MeshCoreService : Service() {
     private var usbReceiverRegistered = false
     @Volatile private var destroyed = false
     private val lifecycleLock = Any()
-    private val isReady: Boolean get() = !destroyed && _readyService.value != null
+    private val isReady: Boolean get() = !destroyed && storageSession?.active == true && _readyService.value != null
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var storageClient: AutoCloseable? = null
+    private var storageSession: StorageSession<MeshCoreDatabase>? = null
+    private var sessionRegistration: AutoCloseable? = null
+    internal val storageGeneration: Long? get() = storageSession?.generation
+    private var closingTransport: Transport? = null
 
     lateinit var scope: CoroutineScope
         private set
@@ -122,9 +133,9 @@ class MeshCoreService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         prefs = Preferences(this)
         diagnostics = DiagnosticsLog(prefs)
+        storageClient = AndroidStorage.get(this).client(lifecycleScope)
         openStorageAndStart()
     }
 
@@ -142,16 +153,14 @@ class MeshCoreService : Service() {
             }
             foregroundStarted = true
         }
-        startupJob = scope.launch(Dispatchers.Main.immediate) {
-            val db = try {
-                withContext(Dispatchers.IO) { MeshCoreDatabase.openEncrypted(this@MeshCoreService) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (unavailable: Exception) {
-                _lastError.value = if (unavailable is StorageUnavailableException) {
-                    unavailable.message ?: StorageReadiness.UNAVAILABLE_MESSAGE
-                } else {
-                    StorageReadiness.UNAVAILABLE_MESSAGE
+        startupJob = lifecycleScope.launch {
+            val storage = AndroidStorage.get(this@MeshCoreService)
+            storage.retry()
+            val opened = storage.state.first { it !is StorageOpenState.Opening }
+            if (opened !is StorageOpenState.Ready) {
+                _lastError.value = when (opened) {
+                    is StorageOpenState.Unavailable -> opened.message
+                    else -> "Encrypted storage is locked."
                 }
                 _startupError.value = _lastError.value
                 diagnostics.log("Service", "Encrypted storage unavailable; radio service stopped")
@@ -160,11 +169,27 @@ class MeshCoreService : Service() {
                 stopSelf()
                 return@launch
             }
-            // withContext checks cancellation on return. Also guard the
-            // lifecycle explicitly so a late open cannot resurrect a service.
             if (destroyed) return@launch
-            initializeRuntime(db)
-            _readyService.value = this@MeshCoreService
+            val session = opened.value
+            session.whileActive {
+                storageSession = session
+                scope = session.consumerScope()
+                sessionRegistration = session.onRevoke {
+                    stopRuntime()
+                    if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
+                    foregroundStarted = false
+                    stopSelf()
+                }
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable) { runCatching { closingTransport?.disconnect() } }
+                    }
+                }
+                initializeRuntime(session.value)
+                _readyService.value = this@MeshCoreService
+            }
             _lastError.value = null
             _startupError.value = null
             // The initial command was nonsticky while storage was opening.
@@ -193,6 +218,7 @@ class MeshCoreService : Service() {
             crypto = androidCryptoProvider(),
             nowSeconds = { System.currentTimeMillis() / 1000 },
             log = { diagnostics.log("Engine", it) },
+            sessionActive = { storageSession?.active == true },
         )
         // The phone's region lives in the radio's RAM; restore it so the
         // handshake re-asserts it, and keep what the user sets.
@@ -200,7 +226,7 @@ class MeshCoreService : Service() {
         scope.launch {
             engine.floodScopeRegion.collect { if (it != null) prefs.floodScope = it }
         }
-        repository = MessageRepository(db, secrets, scope)
+        repository = MessageRepository(db, secrets, scope, storageSession)
         repository.start(engine)
         // The block/filter sets are read on every inbound message, so
         // they live on the repository rather than behind a prefs lookup
@@ -307,23 +333,33 @@ class MeshCoreService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        startupJob?.cancel()
+        storageClient?.close()
+        storageClient = null
+        stopRuntime()
+        sessionRegistration?.close()
+        sessionRegistration = null
+        lifecycleScope.cancel()
+        if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundStarted = false
+        super.onDestroy()
+    }
+
+    private fun stopRuntime() {
         synchronized(lifecycleLock) {
-            destroyed = true
             _readyService.value = null
-            startupJob?.cancel()
             supervisor?.stop()
             supervisor = null
+            closingTransport = _activeTransport.value ?: closingTransport
             if (::engine.isInitialized) engine.detach()
             _activeTransport.value = null
+            if (::scope.isInitialized) scope.cancel()
         }
         if (usbReceiverRegistered) {
             unregisterReceiver(usbDetachReceiver)
             usbReceiverRegistered = false
         }
-        scope.cancel()
-        if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
-        foregroundStarted = false
-        super.onDestroy()
     }
 
     // ------------------------------------------------------------------
@@ -438,6 +474,7 @@ class MeshCoreService : Service() {
             onError = { _lastError.value = it },
             log = { diagnostics.log("Service", it) },
             now = { System.currentTimeMillis() },
+            connectionAllowed = { isReady },
         ).also { it.start() }
     }
 
@@ -492,7 +529,8 @@ class MeshCoreService : Service() {
      * instead, which is honest about what it needs: the user watching a
      * two-minute progress bar.
      */
-    suspend fun <T> withRadioHandedOver(block: suspend (UpdateHandover) -> T): T {
+    suspend fun <T> withRadioHandedOver(block: suspend (UpdateHandover) -> T): T =
+        (storageSession ?: throw CancellationException("The radio service is not ready")).withSession {
         if (!isReady) throw CancellationException("The radio service is not ready")
         val memory = currentMemory
         supervisor?.stop()
@@ -520,7 +558,7 @@ class MeshCoreService : Service() {
             releaseRadio = release,
         )
 
-        return try {
+        return@withSession try {
             block(handover)
         } finally {
             _firmwareUpdateRunning.value = false

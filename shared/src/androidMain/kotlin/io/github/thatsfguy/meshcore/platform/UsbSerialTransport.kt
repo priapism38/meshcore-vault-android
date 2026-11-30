@@ -68,16 +68,19 @@ class UsbSerialTransport(
             val p = withContext(Dispatchers.IO) {
                 val conn = usbManager.openDevice(device)
                     ?: error("Failed to open USB device ${device.deviceName}")
-                UsbSerialProber.open(device, conn, MESHCORE_USB_BAUD)
-                    ?: run {
-                        conn.close()
-                        error(
+                try {
+                    val opened = UsbSerialProber.open(device, conn, MESHCORE_USB_BAUD)
+                        ?: error(
                             "No USB-serial driver for VID=0x${device.vendorId.toString(16)} " +
                                 "PID=0x${device.productId.toString(16)}",
                         )
-                    }
+                    // Own the port before a cancelled dispatcher handoff can discard it.
+                    opened.also { port = it }
+                } catch (failure: Throwable) {
+                    conn.close()
+                    throw failure
+                }
             }
-            port = p
             decoder.reset()
 
             readJob = scope.launch(Dispatchers.IO) {

@@ -1,6 +1,7 @@
 package io.github.thatsfguy.meshcore.android.storage
 
 import io.github.thatsfguy.meshcore.android.BuildConfig
+import io.github.thatsfguy.meshcore.android.StorageSession
 import io.github.thatsfguy.meshcore.presentation.Inbox
 import io.github.thatsfguy.meshcore.presentation.RepeaterSignals
 import io.github.thatsfguy.meshcore.protocol.Codes
@@ -30,11 +31,19 @@ import kotlinx.coroutines.sync.withLock
  * pubkey. The engine holds live truth; this repository is the durable
  * mirror that survives restarts and disconnects.
  */
-class MessageRepository(
-    private val db: MeshCoreDatabase,
+class MessageRepository internal constructor(
+    private val database: MeshCoreDatabase,
     private val secrets: SecretsRepository,
     private val scope: CoroutineScope,
+    private val session: StorageSession<MeshCoreDatabase>? = null,
 ) {
+    private val db: MeshCoreDatabase get() {
+        session?.checkActive()
+        return database
+    }
+
+    private suspend fun <R> withSession(block: suspend () -> R): R =
+        if (session == null) block() else session.withSession { block() }
     /** The radio currently attached — set by the service on SELF_INFO. */
     @Volatile var selfKey: String = ""
 
@@ -61,15 +70,15 @@ class MessageRepository(
      * failed this session. [throttle] skips a pass run within the last
      * minute, for triggers that fire on every message.
      */
-    suspend fun autoAddUsefulRepeaters(engine: MeshCoreEngine, throttle: Boolean = false) {
+    suspend fun autoAddUsefulRepeaters(engine: MeshCoreEngine, throttle: Boolean = false): Unit = withSession {
         val rules = repeaterRules()
-        if (!rules.any) return
+        if (!rules.any) return@withSession
         val now = System.currentTimeMillis()
-        if (throttle && now - lastAutoAddPass < AUTO_ADD_THROTTLE_MS) return
+        if (throttle && now - lastAutoAddPass < AUTO_ADD_THROTTLE_MS) return@withSession
         autoAddLock.withLock {
             lastAutoAddPass = now
             val self = resolveSelfKey(engine)
-            if (self.isEmpty()) return
+            if (self.isEmpty()) return@withSession
             val heard = db.discovered().allOnce(self)
             val counts = RepeaterSignals.relayCounts(
                 db.messages().routesSince(self, now - RepeaterSignals.RELAY_WINDOW_MS)
@@ -102,7 +111,7 @@ class MessageRepository(
                 when (outcome) {
                     MeshCoreEngine.AddOutcome.Added -> db.discovered().delete(self, key)
                     // Full now: the rest would fail the same way.
-                    MeshCoreEngine.AddOutcome.TableFull -> return
+                    MeshCoreEngine.AddOutcome.TableFull -> return@withSession
                     else -> autoAddTried += key
                 }
             }
@@ -287,7 +296,7 @@ class MessageRepository(
      * all. Gating this on a non-empty list left a radio whose slots were
      * all cleared showing every stale row forever.
      */
-    internal suspend fun reconcileChannels(self: String, live: List<Channel>) =
+    internal suspend fun reconcileChannels(self: String, live: List<Channel>): Unit = withSession {
         channelReconcileLock.withLock {
             val liveByIdx = live.associateBy { it.index }
             for (row in db.channels().allOnce(self)) {
@@ -306,6 +315,7 @@ class MessageRepository(
             for (ch in live) persistChannel(self, ch)
             db.channels().deleteAbsent(self, live.map { it.index })
         }
+    }
 
     /**
      * Whether [now] is the channel [row] was stored for. **The key is
@@ -325,7 +335,7 @@ class MessageRepository(
      * its row (and with it the unread count) and its slot-keyed
      * preferences. Used by the reconcile above and by deleting a channel.
      */
-    suspend fun forgetChannelSlot(self: String, idx: Int) {
+    suspend fun forgetChannelSlot(self: String, idx: Int): Unit = withSession {
         db.messages().clearThread(self, KIND_CHANNEL, idx.toString())
         db.channels().delete(self, idx)
         onChannelSlotForgotten(idx)
@@ -371,7 +381,7 @@ class MessageRepository(
         engine.selfInfo.value?.publicKeyHex ?: selfKey
 
     /** Internal for tests: the vault-failure path has no other seam. */
-    internal suspend fun persistChannel(self: String, ch: Channel) {
+    internal suspend fun persistChannel(self: String, ch: Channel): Unit = withSession {
         // No keystore → no PSK at rest. That is the right call for the
         // key; it was the wrong call for the ROW, which used to be
         // dropped with it — so on a device whose Keystore is unusable
@@ -391,7 +401,7 @@ class MessageRepository(
     }
 
     /** Internal for tests: the self-key guard has no other seam. */
-    internal suspend fun handle(engine: MeshCoreEngine, event: MeshEvent) {
+    internal suspend fun handle(engine: MeshCoreEngine, event: MeshEvent): Unit = withSession {
         // Through resolveSelfKey, not the raw field: [selfKey] is
         // assigned by the service from a different coroutine collecting
         // the same flow, so reading it here raced — and on this path
@@ -400,7 +410,7 @@ class MessageRepository(
         // SELF_INFO is authoritative and is already set by the time any
         // message event can exist.
         val self = resolveSelfKey(engine)
-        if (self.isEmpty()) return
+        if (self.isEmpty()) return@withSession
         when (event) {
             is MeshEvent.DirectMessageReceived -> {
                 val peer = event.senderKeyHex ?: event.senderPrefixHex
@@ -417,7 +427,7 @@ class MessageRepository(
                 if (BlockList.isBlockableMessage(event.txtType) &&
                     BlockList.isBlockedSender(event.senderKeyHex, blockedKeys)
                 ) {
-                    return
+                    return@withSession
                 }
                 // CLI replies can echo secrets (`get guest.password`,
                 // `get prv.key`); redact before they become durable rows.
@@ -449,9 +459,9 @@ class MessageRepository(
                                 db.contacts().bumpUnread(self, peer, System.currentTimeMillis())
                                 notifyReaction(KIND_DM, peer, event.roomAuthorLabel, r)
                             }
-                            return
+                            return@withSession
                         }
-                        ReactionOutcome.Consumed -> return
+                        ReactionOutcome.Consumed -> return@withSession
                         ReactionOutcome.NotAReaction -> Unit
                     }
                 }
@@ -530,7 +540,7 @@ class MessageRepository(
                 // display text (MESHCORE_PROTOCOL §9 — a group message
                 // carries no sender key), so this stops a spammer who
                 // keeps their name and nothing more.
-                if (BlockList.isFilteredChannelName(event.senderName, filteredChannelNames)) return
+                if (BlockList.isFilteredChannelName(event.senderName, filteredChannelNames)) return@withSession
                 // A reply to a direct-message request we made: add them, so
                 // direct messages work both ways. Only for a request we
                 // actually sent — see DmRequest.decide. The message is still
@@ -573,9 +583,9 @@ class MessageRepository(
                             )
                             notifyReaction(KIND_CHANNEL, channelKey, event.senderName, r)
                         }
-                        return
+                        return@withSession
                     }
-                    ReactionOutcome.Consumed -> return
+                    ReactionOutcome.Consumed -> return@withSession
                     ReactionOutcome.NotAReaction -> Unit
                 }
                 val inserted = db.messages().insert(
@@ -665,7 +675,7 @@ class MessageRepository(
                         // point of `lastModified` (see LastHeard).
                         heardAt = System.currentTimeMillis() / 1000,
                     )
-                    return
+                    return@withSession
                 }
                 val now = System.currentTimeMillis()
                 val prev = db.discovered().get(self, keyHex)
@@ -845,7 +855,7 @@ class MessageRepository(
     }
 
     /** Merge one emoji into a message's reaction counts. */
-    suspend fun addReaction(target: MessageEntity, emoji: String) {
+    suspend fun addReaction(target: MessageEntity, emoji: String): Unit = withSession {
         val counts = ReactionCounts.decode(target.reactionsJson).toMutableMap()
         counts[emoji] = (counts[emoji] ?: 0) + 1
         db.messages().setReactions(target.id, ReactionCounts.encode(counts))
@@ -858,9 +868,9 @@ class MessageRepository(
         return Reactions.encode(hash, emoji)
     }
 
-    suspend fun messageById(id: Long): MessageEntity? = db.messages().byId(id)
+    suspend fun messageById(id: Long): MessageEntity? = withSession { db.messages().byId(id) }
 
-    suspend fun deleteMessage(id: Long) = db.messages().deleteById(id)
+    suspend fun deleteMessage(id: Long): Unit = withSession { db.messages().deleteById(id) }
 
     // ------------------------------------------------------------------
     // Retention (PARITY §3) — history that isn't kept can't leak
@@ -879,10 +889,10 @@ class MessageRepository(
         defaultPolicy: Retention.Policy,
         channelOverrides: Map<Int, Retention.Policy> = emptyMap(),
         nowSeconds: Long = System.currentTimeMillis() / 1000,
-    ): Int {
+    ): Int = withSession {
         val key = selfKey
-        if (key.isEmpty()) return 0
-        if (!defaultPolicy.isBounded && channelOverrides.values.none { it.isBounded }) return 0
+        if (key.isEmpty()) return@withSession 0
+        if (!defaultPolicy.isBounded && channelOverrides.values.none { it.isBounded }) return@withSession 0
 
         var removed = 0
         for (thread in db.messages().threadKeys(key)) {
@@ -899,7 +909,7 @@ class MessageRepository(
                 removed += db.messages().trimThreadTo(key, thread.kind, thread.peerKey, keep)
             }
         }
-        return removed
+        return@withSession removed
     }
 
     // ------------------------------------------------------------------
@@ -924,9 +934,9 @@ class MessageRepository(
      * Keystore; secrets are handled separately so that "forget my
      * history" and "forget my keys" stay distinct decisions.
      */
-    suspend fun purgeLocal(): PurgeCounts {
+    suspend fun purgeLocal(): PurgeCounts = withSession {
         val key = selfKey
-        if (key.isEmpty()) return PurgeCounts()
+        if (key.isEmpty()) return@withSession PurgeCounts()
         val counts = PurgeCounts(
             messages = db.messages().countAll(key),
             contacts = db.contacts().allOnce(key).size,
@@ -939,7 +949,7 @@ class MessageRepository(
         for (channel in db.channels().allOnce(key)) db.channels().delete(key, channel.idx)
         db.discovered().clear(key)
         db.neighbours().clearAll(key)
-        return counts
+        return@withSession counts
     }
 
     /**
@@ -952,11 +962,11 @@ class MessageRepository(
         text: String,
         timestamp: Long,
         txtType: Int = 0,
-    ): Long {
+    ): Long = withSession {
         // Any outgoing traffic marks the node as interacted-with (drives
         // the Nodes tab's recency sort).
         db.contacts().touchLastMessage(selfKey, peerKeyHex, System.currentTimeMillis())
-        return db.messages().insert(
+        return@withSession db.messages().insert(
             MessageEntity(
                 selfKey = selfKey,
                 kind = KIND_DM,
@@ -975,7 +985,7 @@ class MessageRepository(
         )
     }
 
-    suspend fun markOutgoingResult(rowId: Long, accepted: Boolean, ackHash: Long?) {
+    suspend fun markOutgoingResult(rowId: Long, accepted: Boolean, ackHash: Long?): Unit = withSession {
         db.messages().updateResult(
             rowId,
             if (accepted) MessageStatus.Sent.ordinal else MessageStatus.Failed.ordinal,
@@ -996,9 +1006,9 @@ class MessageRepository(
         text: String,
         timestamp: Long,
         contentKey: String,
-    ): Long {
+    ): Long = withSession {
         db.channels().touchLastMessage(selfKey, channelIndex, System.currentTimeMillis())
-        return db.messages().insert(
+        return@withSession db.messages().insert(
             MessageEntity(
                 selfKey = selfKey,
                 kind = KIND_CHANNEL,
@@ -1053,10 +1063,10 @@ class MessageRepository(
         text: String,
         maxAttempts: Int = SendRetry.DEFAULT_MAX_ATTEMPTS,
         floodFallbackEnabled: Boolean = true,
-    ) {
+    ): Unit = withSession {
         val self = selfKey
         val key = peerKeyHex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
-        if (key.size < 6) return
+        if (key.size < 6) return@withSession
         val timestamp = System.currentTimeMillis() / 1000
         val rowId = recordOutgoingDm(peerKeyHex, text, timestamp)
 
@@ -1235,12 +1245,12 @@ class MessageRepository(
         contactKey: String,
         path: ByteArray,
         hashWidth: Int = meshHashWidth(),
-    ) {
+    ): Unit = withSession {
         val hex = path.joinToString("") { "%02x".format(it) }
         // Don't record what we would only have to delete again. The
         // zero-padded rows an older build wrote came in through exactly
         // this door.
-        if (hashWidth in 1..4 && !PathHistoryHygiene.isUsable(hex, hashWidth)) return
+        if (hashWidth in 1..4 && !PathHistoryHygiene.isUsable(hex, hashWidth)) return@withSession
         val existing = db.paths().get(self, contactKey, hex)
         db.paths().upsert(
             existing?.copy(lastUsedAt = System.currentTimeMillis())
@@ -1259,8 +1269,8 @@ class MessageRepository(
      * these as routes to PIN, so a junk row isn't cosmetic — it is a
      * route the user can select and then wonder why nothing arrives.
      */
-    suspend fun repairPathHistory(self: String, hashWidth: Int) {
-        if (hashWidth !in 1..4 || self.isEmpty()) return
+    suspend fun repairPathHistory(self: String, hashWidth: Int): Unit = withSession {
+        if (hashWidth !in 1..4 || self.isEmpty()) return@withSession
         var deleted = 0
         var restated = 0
         for (row in db.paths().allOnce(self)) {
@@ -1293,8 +1303,8 @@ class MessageRepository(
     }
 
     /** Credit (or debit) the path an ack was sent over. */
-    suspend fun scorePath(ackHash: Long, delivered: Boolean) {
-        val (contactKey, pathHex) = ackPaths.remove(ackHash) ?: return
+    suspend fun scorePath(ackHash: Long, delivered: Boolean): Unit = withSession {
+        val (contactKey, pathHex) = ackPaths.remove(ackHash) ?: return@withSession
         val row = db.paths().get(selfKey, contactKey, pathHex) ?: newPathRow(contactKey, pathHex)
         db.paths().upsert(
             if (delivered) {
@@ -1333,11 +1343,11 @@ class MessageRepository(
      * means we do not know which message was carried — and a repeat
      * count on the wrong message looks exactly like a right one.
      */
-    suspend fun noteDirectRepeat(destHash: Int, pathHex: String, width: Int) {
+    suspend fun noteDirectRepeat(destHash: Int, pathHex: String, width: Int): Unit = withSession {
         // `selfKey ?: return` was elvis on a non-null String — the guard
         // never fired, and the query below ran against "".
         val self = selfKey
-        if (self.isEmpty()) return
+        if (self.isEmpty()) return@withSession
         val now = System.currentTimeMillis()
         val recent = db.messages().recentOutgoingDms(self, now - DM_REPEAT_WINDOW_MS)
         val credited = MessageRepeats.creditDirect(
@@ -1356,11 +1366,11 @@ class MessageRepository(
                     "peers=${recent.map { it.peerKey.take(4) }} credited=${credited?.id}",
             )
         }
-        val row = recent.firstOrNull { it.id == credited?.id } ?: return
+        val row = recent.firstOrNull { it.id == credited?.id } ?: return@withSession
         noteRepeat(row, pathHex, width)
     }
 
-    suspend fun markChannelResult(contentKey: String, accepted: Boolean) {
+    suspend fun markChannelResult(contentKey: String, accepted: Boolean): Unit = withSession {
         db.messages().updateStatusByContentKey(
             selfKey, contentKey,
             if (accepted) MessageStatus.Sent.ordinal else MessageStatus.Failed.ordinal,

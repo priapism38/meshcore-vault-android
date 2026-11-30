@@ -25,10 +25,19 @@ abstract class MeshCoreDatabase : RoomDatabase() {
     abstract fun discovered(): DiscoveredDao
     abstract fun neighbours(): NeighbourDao
 
+    private var cipherPassword: ByteArray? = null
+
+    override fun close() {
+        try {
+            super.close()
+        } finally {
+            cipherPassword?.fill(0)
+            cipherPassword = null
+        }
+    }
+
     companion object {
         private const val DB_NAME = "meshcore.db"
-
-        @Volatile private var instance: MeshCoreDatabase? = null
 
         /** v2 adds path_history — message/contact data is preserved. */
         private val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -328,33 +337,115 @@ abstract class MeshCoreDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * Blocking entry point; callers run this on Dispatchers.IO. Key loading,
-         * migration and the first REAL open share one process-wide lock. Nothing
-         * is published until SQLCipher and Room have validated the on-disk store.
-         */
-        fun openEncrypted(context: Context): MeshCoreDatabase = instance ?: synchronized(this) {
-            instance ?: openVerified(context.applicationContext).also { instance = it }
+        /** The session owner serializes opens and owns the returned Room instance. */
+        internal fun openEncrypted(context: Context): MeshCoreDatabase {
+            var candidate: MeshCoreDatabase? = null
+            var keyText: ByteArray? = null
+            try {
+                System.loadLibrary("sqlcipher")
+                val databaseFile = context.getDatabasePath(DB_NAME)
+                val files = DatabaseMigrationFiles(databaseFile)
+                files.checkForHistoricalFiles()
+                val prefs = Preferences(context)
+                files.prepareInitialCreationIntent(DatabaseKey.hasWrapper(prefs))
+                val key = kotlinx.coroutines.runBlocking {
+                    DatabaseKey.prepare(prefs, files.mayCreateKey())
+                }
+                val password = try { passphraseText(key.passphrase) } finally { key.passphrase.fill(0) }
+                keyText = password
+                files.prepare(
+                    exportAndVerify = { source, target -> migratePlaintextToEncrypted(source, target, password) },
+                    verifyEncrypted = { file -> verifyEncrypted(file, password) },
+                )
+                files.prepareInitialCreation(
+                    createAndVerify = { file ->
+                        buildVerifiedRoom(context, file.absolutePath, password).close()
+                        // A read-only verification of a WAL-mode file can create a
+                        // new WAL index. Promote one self-contained file instead.
+                        SQLiteDatabase.openDatabase(file.path, password, null, SQLiteDatabase.OPEN_READWRITE,
+                            preserveDatabaseOnCorruption, null).use { db ->
+                            db.rawQuery("PRAGMA journal_mode=DELETE", null).use { mode ->
+                                check(mode.moveToFirst() && mode.getString(0).equals("delete", ignoreCase = true))
+                            }
+                        }
+                    },
+                    verifyEncrypted = { file -> verifyEncrypted(file, password) },
+                )
+                check(databaseFile.isFile) { "Expected the prepared database" }
+                verifyBeforeWritableOpen(context, databaseFile, password)
+                candidate = buildVerifiedRoom(context, DB_NAME, password)
+                key.commitVerifiedOpen()
+                files.finishAfterVerifiedOpen()
+                DatabaseKey.markEncrypted()
+                return candidate
+            } catch (failure: Throwable) {
+                runCatching { candidate?.close() }
+                val unavailable = classifyOpenFailure(failure)
+                DatabaseKey.markUnavailable(unavailable.reason.safeMessage)
+                throw unavailable
+            } finally {
+                keyText?.fill(0)
+            }
         }
 
-        private fun openVerified(context: Context): MeshCoreDatabase {
-            var candidate: MeshCoreDatabase? = null
-            var passphrase: ByteArray? = null
+        internal fun closeEncrypted(database: MeshCoreDatabase) = database.close()
+
+        /** SQLite can unlink WAL/SHM on a failed native open, even with a preserving error handler. */
+        private fun verifyBeforeWritableOpen(context: Context, database: File, password: ByteArray) {
+            val suffixes = listOf("", "-wal", "-shm", "-journal")
+            val source = suffixes.map { File(database.path + it) }.filter { it.exists() }
+            // All writers are stopped while the session owner opens storage. A cache
+            // copy lets SQLite recover a hot journal or checkpoint without touching history.
+            val scratch = File(context.cacheDir, "meshcore-encrypted-open-check")
+            if (!scratch.isDirectory) check(scratch.mkdir())
+            val copy = File(scratch, "candidate.db")
+            val owned = suffixes.map { File(copy.path + it) }
+            fun clearCopy() {
+                check(requireNotNull(scratch.listFiles()).all { it in owned && it.isFile })
+                owned.filter(File::exists).forEach { check(it.delete()) }
+            }
+            clearCopy()
+            var primaryFailure: Throwable? = null
             try {
-                val files = DatabaseMigrationFiles(context.getDatabasePath(DB_NAME))
-                files.checkForHistoricalFiles()
-                passphrase = kotlinx.coroutines.runBlocking {
-                    DatabaseKey.passphrase(Preferences(context), KeystoreSecretVault(), files.mayCreateKey())
+                source.forEach { it.copyTo(File(copy.path + it.name.removePrefix(database.name))) }
+                SQLiteDatabase.openDatabase(copy.path, password, null, SQLiteDatabase.OPEN_READWRITE,
+                    preserveDatabaseOnCorruption, null).use { verifyIntegrity(it, encrypted = true) }
+                // Room can change journal mode before rejecting a schema or migration.
+                try {
+                    buildVerifiedRoom(context, copy.absolutePath, password).close()
+                } catch (failure: IllegalStateException) {
+                    if (failure is StorageUnavailableException) throw failure
+                    throw StorageUnavailableException(StorageFailureReason.DATABASE_REJECTED, failure)
                 }
-                // A linkage error is a storage failure, never permission to build
-                // a framework SQLite database or a separate empty recovery store.
-                System.loadLibrary("sqlcipher")
-                val keyText = passphraseText(passphrase)
-                files.prepare(
-                    exportAndVerify = { source, target -> migratePlaintextToEncrypted(source, target, keyText) },
-                    verifyEncrypted = { file -> verifyEncrypted(file, keyText) },
-                )
-                candidate = Room.databaseBuilder(context, MeshCoreDatabase::class.java, DB_NAME)
+            } catch (failure: Throwable) {
+                primaryFailure = failure
+                throw failure
+            } finally {
+                try { clearCopy() } catch (cleanup: Exception) {
+                    primaryFailure?.addSuppressed(cleanup) ?: throw cleanup
+                }
+            }
+        }
+
+        internal fun classifyOpenFailure(failure: Throwable): StorageUnavailableException {
+            if (failure is StorageUnavailableException) return failure
+            val reason = when (failure) {
+                is LinkageError -> StorageFailureReason.NATIVE_LIBRARY_UNAVAILABLE
+                is android.database.sqlite.SQLiteDatabaseCorruptException -> StorageFailureReason.DATABASE_REJECTED
+                is android.database.sqlite.SQLiteException ->
+                    if (failure.message.orEmpty().contains("not a database", ignoreCase = true))
+                        StorageFailureReason.DATABASE_REJECTED else StorageFailureReason.UNKNOWN
+                is Exception -> StorageFailureReason.UNKNOWN
+                else -> throw failure
+            }
+            return StorageUnavailableException(reason, failure)
+        }
+
+        private fun buildVerifiedRoom(context: Context, name: String, password: ByteArray): MeshCoreDatabase {
+            val helperPassword = password.copyOf()
+            var database: MeshCoreDatabase? = null
+            try {
+                database = Room.databaseBuilder(context, MeshCoreDatabase::class.java, name)
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                         MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8,
@@ -362,34 +453,27 @@ abstract class MeshCoreDatabase : RoomDatabase() {
                         MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17,
                         MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20,
                     )
-                    .openHelperFactory(PreservingCipherOpenHelperFactory(keyText))
+                    .openHelperFactory(PreservingCipherOpenHelperFactory(helperPassword))
                     .build()
-                val opened = candidate.openHelper.writableDatabase
-                opened.query("PRAGMA quick_check").use { result ->
-                    check(result.moveToFirst() && result.getString(0) == "ok" && !result.moveToNext()) {
-                        "Database integrity verification failed"
-                    }
-                }
-                files.finishAfterVerifiedOpen()
-                DatabaseKey.markEncrypted()
-                return candidate
+                database.cipherPassword = helperPassword
+                val opened = database.openHelper.writableDatabase
+                opened.query("PRAGMA quick_check").use(::requireQuickCheck)
+                return database
             } catch (t: Throwable) {
-                runCatching { candidate?.close() }
-                val unavailable = if (t is StorageUnavailableException) t else StorageUnavailableException(
-                    "Encrypted storage could not be opened. Your history is preserved. Unlock your device and retry; if the problem continues, recovery is required.",
-                    t,
-                )
-                DatabaseKey.markUnavailable(requireNotNull(unavailable.message))
-                // The exception retains diagnostics; UI sees only the safe message.
-                throw unavailable
-            } finally {
-                passphrase?.fill(0)
+                runCatching { database?.close() }
+                helperPassword.fill(0)
+                throw t
             }
         }
 
         /** Hex TEXT preserves compatibility with the passphrases used by earlier builds. */
-        private fun passphraseText(passphrase: ByteArray): ByteArray =
-            passphrase.joinToString("") { "%02x".format(it) }.encodeToByteArray()
+        private fun passphraseText(passphrase: ByteArray): ByteArray {
+            val digits = "0123456789abcdef"
+            return ByteArray(passphrase.size * 2) { index ->
+                val b = passphrase[index / 2].toInt()
+                digits[if (index % 2 == 0) (b ushr 4) and 15 else b and 15].code.toByte()
+            }
+        }
 
         /** Only the work snapshot is opened for writes; original WAL/journal files stay intact. */
         private fun migratePlaintextToEncrypted(source: File, target: File, keyText: ByteArray) {
@@ -403,8 +487,7 @@ abstract class MeshCoreDatabase : RoomDatabase() {
                 verifyIntegrity(plain, encrypted = false)
                 version = plain.version
                 expected = tableCounts(plain)
-                val escapedPath = target.absolutePath.replace("'", "''")
-                plain.execSQL("ATTACH DATABASE '$escapedPath' AS encrypted KEY '${keyText.decodeToString()}'")
+                plain.execSQL("ATTACH DATABASE ? AS encrypted KEY ?", arrayOf(target.absolutePath, keyText))
                 try {
                     plain.rawQuery("SELECT sqlcipher_export('encrypted')", null).use { check(it.moveToFirst()) }
                     // sqlcipher_export intentionally does not copy user_version.
@@ -430,13 +513,17 @@ abstract class MeshCoreDatabase : RoomDatabase() {
         }
 
         private fun verifyIntegrity(database: SQLiteDatabase, encrypted: Boolean) {
-            database.rawQuery("PRAGMA quick_check", null).use { cursor ->
-                check(cursor.moveToFirst() && cursor.getString(0) == "ok" && !cursor.moveToNext()) {
-                    "SQLite integrity verification failed"
-                }
-            }
+            database.rawQuery("PRAGMA quick_check", null).use(::requireQuickCheck)
             if (encrypted) database.rawQuery("PRAGMA cipher_integrity_check", null).use { cursor ->
-                check(!cursor.moveToFirst()) { "SQLCipher integrity verification failed" }
+                if (cursor.moveToFirst()) throw StorageUnavailableException(StorageFailureReason.DATABASE_REJECTED,
+                    IllegalStateException("SQLCipher integrity check returned errors"))
+            }
+        }
+
+        internal fun requireQuickCheck(cursor: android.database.Cursor) {
+            if (!cursor.moveToFirst() || cursor.getString(0) != "ok" || cursor.moveToNext()) {
+                throw StorageUnavailableException(StorageFailureReason.DATABASE_REJECTED,
+                    IllegalStateException("SQLite integrity check returned an invalid result"))
             }
         }
 

@@ -24,6 +24,27 @@ import kotlin.test.assertTrue
  */
 class ReconnectSupervisorTest {
 
+    @Test
+    fun revocationAfterTransportPublicationPreventsConnectionAndRetry() = runTest {
+        val transport = FakeTransport(FakeTransport.Outcome.Holds)
+        var allowed = true
+        var builds = 0
+        val supervisor = ReconnectSupervisor(
+            scope = backgroundScope,
+            build = { builds++; transport },
+            onTransport = { _, _ -> allowed = false },
+            onError = {}, log = {}, now = { testScheduler.currentTime },
+            connectionAllowed = { allowed },
+        )
+        supervisor.start()
+        runCurrent()
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals(0, transport.connectCalls)
+        assertEquals(1, transport.disconnectCalls)
+        assertEquals(1, builds)
+    }
+
     /** A transport whose connect outcome each attempt is scripted. */
     private class FakeTransport(
         private val outcome: Outcome,

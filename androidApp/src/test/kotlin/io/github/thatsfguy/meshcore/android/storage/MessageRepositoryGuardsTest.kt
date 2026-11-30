@@ -1,7 +1,10 @@
 package io.github.thatsfguy.meshcore.android.storage
 
+import io.github.thatsfguy.meshcore.model.Channel
+
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import io.github.thatsfguy.meshcore.android.StorageSession
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.engine.MeshEvent
 import io.github.thatsfguy.meshcore.platform.AndroidCryptoProvider
@@ -15,7 +18,17 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Before
@@ -23,6 +36,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -37,6 +51,36 @@ import kotlin.test.assertTrue
  */
 @RunWith(RobolectricTestRunner::class)
 class MessageRepositoryGuardsTest {
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun revocationAwaitsAnExternalRepositoryCallerAndPreventsItsLateInsert() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val cleanup = CompletableDeferred<Unit>()
+        val session = StorageSession(1, db)
+        val vault = object : SecretVault {
+            override suspend fun seal(plaintext: ByteArray): ByteArray {
+                entered.complete(Unit)
+                try { awaitCancellation() } finally { withContext(NonCancellable) { cleanup.await() } }
+            }
+            override suspend fun unseal(sealed: ByteArray) = sealed
+        }
+        val repository = MessageRepository(db, SecretsRepository(prefs, vault),
+            session.consumerScope(StandardTestDispatcher(testScheduler)), session)
+        val caller = launch { repository.persistChannel(selfHex, Channel(0, "private", ByteArray(16))) }
+        entered.await()
+        session.revoke()
+        val stopped = async { session.awaitStopped() }
+        runCurrent()
+        assertFalse(stopped.isCompleted)
+        cleanup.complete(Unit)
+        stopped.await()
+        caller.join()
+        assertTrue(db.channels().allOnce(selfHex).isEmpty())
+        var rejected = false
+        try { repository.messageById(1) } catch (_: CancellationException) { rejected = true }
+        assertTrue(rejected)
+    }
 
     private val self = ByteArray(32) { 0x11 }
     private val selfHex = self.joinToString("") { "%02x".format(it) }

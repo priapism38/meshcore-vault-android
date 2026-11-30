@@ -23,7 +23,7 @@ import android.content.ServiceConnection
 import android.hardware.usb.UsbDevice
 import android.os.IBinder
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
+import io.github.thatsfguy.meshcore.android.StorageSession
 import io.github.thatsfguy.meshcore.presentation.UnitSystem
 import io.github.thatsfguy.meshcore.android.service.MeshCoreService
 import io.github.thatsfguy.meshcore.android.storage.ChannelEntity
@@ -65,6 +65,7 @@ import io.github.thatsfguy.meshcore.util.toHex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -115,8 +116,14 @@ private fun deviceCountry(app: Application): String? =
 
 class MeshCoreViewModel internal constructor(
     app: Application,
-    private val db: MeshCoreDatabase,
+    private val storageSession: StorageSession<MeshCoreDatabase>,
 ) : AndroidViewModel(app) {
+
+    private val storageScope = storageSession.consumerScope(Dispatchers.Main.immediate)
+    private val db: MeshCoreDatabase get() {
+        storageSession.checkActive()
+        return storageSession.value
+    }
 
     val prefs = Preferences(app)
 
@@ -131,7 +138,7 @@ class MeshCoreViewModel internal constructor(
     val unitSystem: StateFlow<UnitSystem> = prefs.unitsFlow
         .map { UnitSystem.resolve(it, deviceCountry(app)) }
         .stateIn(
-            viewModelScope,
+            storageScope,
             SharingStarted.Eagerly,
             UnitSystem.resolve(prefs.units, deviceCountry(app)),
         )
@@ -148,12 +155,12 @@ class MeshCoreViewModel internal constructor(
             if (cleared || !bindRequested) return
             serviceReadiness?.cancel()
             val local = binder as? MeshCoreService.LocalBinder ?: return
-            serviceReadiness = viewModelScope.launch {
+            serviceReadiness = storageScope.launch {
                 // onBind can precede the asynchronous storage open. Never
                 // publish the service until its engine and repository exist.
                 combine(local.readyService, local.startupError) { ready, error -> ready to error }
                     .collect { (ready, error) ->
-                        _service.value = ready
+                        _service.value = ready?.takeIf { it.storageGeneration == storageSession.generation && storageSession.active }
                         serviceStartError.value = if (ready == null) error else null
                     }
             }
@@ -169,14 +176,20 @@ class MeshCoreViewModel internal constructor(
         override fun onNullBinding(name: ComponentName) = releaseBinding()
     }
 
+    private val sessionRegistration = storageSession.onRevoke {
+        cleared = true
+        releaseBinding()
+    }
+
     init {
+        storageSession.checkActive()
         check(db.isOpen) { "The encrypted database must be opened before the application ViewModel" }
         ensureServiceStarted()
     }
 
     /** A foreground visit may retry a prior storage or Android service refusal. */
     fun ensureServiceStarted() {
-        if (cleared || _service.value != null) return
+        if (cleared || !storageSession.active || _service.value != null) return
         val app = getApplication<Application>()
         try {
             MeshCoreService.start(app)
@@ -206,6 +219,8 @@ class MeshCoreViewModel internal constructor(
     override fun onCleared() {
         cleared = true
         releaseBinding()
+        storageScope.cancel()
+        sessionRegistration.close()
         super.onCleared()
     }
 
@@ -215,15 +230,15 @@ class MeshCoreViewModel internal constructor(
 
     val engineState: StateFlow<EngineState> = _service.flatMapLatest {
         it?.engine?.state ?: flowOf(EngineState.Detached)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, EngineState.Detached)
+    }.stateIn(storageScope, SharingStarted.Eagerly, EngineState.Detached)
 
     val selfInfo: StateFlow<SelfInfo?> = _service.flatMapLatest {
         it?.engine?.selfInfo ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     val deviceInfo: StateFlow<DeviceInfo?> = _service.flatMapLatest {
         it?.engine?.deviceInfo ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     /**
      * Firmware updates. Its own state machine and its own class: the
@@ -232,7 +247,7 @@ class MeshCoreViewModel internal constructor(
      */
     val firmware = FirmwareUpdateController(
         context = app,
-        scope = viewModelScope,
+        scope = storageScope,
         crypto = io.github.thatsfguy.meshcore.platform.androidCryptoProvider(),
         serviceProvider = { _service.value },
     )
@@ -257,7 +272,7 @@ class MeshCoreViewModel internal constructor(
     fun rememberOtaAddress(keyHex: String, address: String) {
         val self = selfKey.value
         if (self.isEmpty()) return
-        viewModelScope.launch {
+        storageScope.launch {
             db.contacts().rememberOtaAddress(
                 self,
                 keyHex,
@@ -279,7 +294,7 @@ class MeshCoreViewModel internal constructor(
         if (board == null && firmware == null) return
         val self = selfKey.value
         if (self.isEmpty()) return
-        viewModelScope.launch {
+        storageScope.launch {
             db.contacts().rememberHardware(self, keyHex, board, firmware)
         }
     }
@@ -287,7 +302,7 @@ class MeshCoreViewModel internal constructor(
     fun forgetOtaAddress(keyHex: String) {
         val self = selfKey.value
         if (self.isEmpty()) return
-        viewModelScope.launch { db.contacts().forgetOtaAddress(self, keyHex) }
+        storageScope.launch { db.contacts().forgetOtaAddress(self, keyHex) }
     }
 
     /**
@@ -306,7 +321,7 @@ class MeshCoreViewModel internal constructor(
     fun setUpdateMode(keyHex: String, inUpdateMode: Boolean, handledAt: Long? = null) {
         val self = selfKey.value
         if (self.isEmpty()) return
-        viewModelScope.launch {
+        storageScope.launch {
             db.contacts().setUpdateMode(
                 selfKey = self,
                 keyHex = keyHex,
@@ -338,7 +353,7 @@ class MeshCoreViewModel internal constructor(
         val svc = _service.value ?: return onResult("The radio service is not running.")
         val contact = dbContacts.value.firstOrNull { it.keyHex == keyHex }
         val announced = contact?.otaAddress
-        viewModelScope.launch {
+        storageScope.launch {
             svc.withRadioHandedOver {
                 val scanner = io.github.thatsfguy.meshcore.platform.AndroidDfuScanner(
                     getApplication(),
@@ -448,7 +463,7 @@ class MeshCoreViewModel internal constructor(
      */
     val heardRepeats: StateFlow<List<HeardRepeats.Echo>> = _service.flatMapLatest {
         it?.engine?.heardRepeats ?: flowOf(emptyList())
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * The engine's monotonic clock, for ageing [heardRepeats].
@@ -464,37 +479,37 @@ class MeshCoreViewModel internal constructor(
 
     val liveContacts: StateFlow<Map<String, Contact>> = _service.flatMapLatest {
         it?.engine?.contacts ?: flowOf(emptyMap())
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyMap())
 
     val liveChannels: StateFlow<List<Channel>> = _service.flatMapLatest {
         it?.engine?.channels ?: flowOf(emptyList())
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     val battery: StateFlow<BatteryAndStorage?> = _service.flatMapLatest {
         it?.engine?.battery ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     val plaintextLink: StateFlow<Boolean> = _service.flatMapLatest {
         it?.engine?.plaintextLink ?: flowOf(false)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    }.stateIn(storageScope, SharingStarted.Eagerly, false)
 
     val connectionLabel: StateFlow<String?> = _service.flatMapLatest {
         it?.connectionLabel ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     val lastError: StateFlow<String?> = _service.flatMapLatest {
         it?.lastError ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     val diagnosticsLines: StateFlow<List<String>> = _service.flatMapLatest {
         it?.diagnostics?.lines ?: flowOf(emptyList())
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /** Login results etc. surfaced as one-shot UI messages. */
     val transientMessage = MutableStateFlow<String?>(null)
 
     init {
-        viewModelScope.launch {
+        storageScope.launch {
             _service.flatMapLatest { it?.engine?.meshEvents ?: flowOf() }.collect { ev ->
                 when (ev) {
                     is MeshEvent.LoginResult ->
@@ -513,17 +528,17 @@ class MeshCoreViewModel internal constructor(
     private val selfKey: StateFlow<String> = _service.flatMapLatest { svc ->
         svc?.engine?.selfInfo ?: flowOf(null)
     }.combine(MutableStateFlow(Unit)) { info, _ -> info?.publicKeyHex ?: "" }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+        .stateIn(storageScope, SharingStarted.Eagerly, "")
 
     val dbContacts: StateFlow<List<ContactEntity>> = selfKey.flatMapLatest { key ->
         if (key.isEmpty()) flowOf(emptyList()) else db.contacts().all(key)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /** Discovery inbox: verified adverts that aren't contacts yet. */
     val discovered: StateFlow<List<io.github.thatsfguy.meshcore.android.storage.DiscoveredEntity>> =
         selfKey.flatMapLatest { key ->
             if (key.isEmpty()) flowOf(emptyList()) else db.discovered().all(key)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * What each heard node has going for it: relayed messages you received,
@@ -558,7 +573,7 @@ class MeshCoreViewModel internal constructor(
                     }
                 }
             }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+        }.stateIn(storageScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     // ------------------------------------------------------------------
     // Reachability — "can I talk to this node?" (GUIDED-UX.md)
@@ -571,7 +586,7 @@ class MeshCoreViewModel internal constructor(
     private val pinnedRoutesTick = MutableStateFlow(0)
 
     init {
-        viewModelScope.launch {
+        storageScope.launch {
             selfKey.collect { key -> reachProofs.value = if (key.isEmpty()) emptyMap() else prefs.reachProofs(key) }
         }
     }
@@ -609,7 +624,7 @@ class MeshCoreViewModel internal constructor(
                     reachabilityOf(contacts, heard, summaries, routes, proofs)
                 }
             }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+        }.stateIn(storageScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     private fun reachabilityOf(
         contacts: List<ContactEntity>,
@@ -674,19 +689,19 @@ class MeshCoreViewModel internal constructor(
      * both routes between us. An answer is recorded as proof. Returns the
      * sentence to show.
      */
-    suspend fun checkReachability(keyHex: String, type: Int): String {
-        val svc = _service.value ?: return "Not connected to a radio."
-        val key = hexToBytesOrNull(keyHex) ?: return "This node's key is not usable."
+    suspend fun checkReachability(keyHex: String, type: Int): String = storageSession.withSession {
+        val svc = _service.value ?: return@withSession "Not connected to a radio."
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession "This node's key is not usable."
         val result = runCatching { svc.engine.discoverPath(key) }.getOrNull()
         val asksPermission = type == Codes.ADV_TYPE_CHAT || type == Codes.ADV_TYPE_SENSOR
         if (result == null) {
-            return io.github.thatsfguy.meshcore.presentation.Reachability.describeCheck(null, null, asksPermission)
+            return@withSession io.github.thatsfguy.meshcore.presentation.Reachability.describeCheck(null, null, asksPermission)
         }
         recordReachProof(keyHex)
         val names = svc.engine.contacts.value.mapValues { (_, c) -> c.name }
         fun labels(path: ByteArray, width: Int) =
             PathCodec.resolveHops(path, width, names).map { it.label }
-        return io.github.thatsfguy.meshcore.presentation.Reachability.describeCheck(
+        io.github.thatsfguy.meshcore.presentation.Reachability.describeCheck(
             labels(result.outPath, result.outHashWidth),
             labels(result.inPath, result.inHashWidth),
             asksPermission,
@@ -706,7 +721,7 @@ class MeshCoreViewModel internal constructor(
      */
     val contactsFull: StateFlow<Boolean> = _service.flatMapLatest { svc ->
         svc?.engine?.contactsFull ?: flowOf(false)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    }.stateIn(storageScope, SharingStarted.Eagerly, false)
 
     /**
      * Add a discovered node as a contact, from the advert we stored.
@@ -722,7 +737,7 @@ class MeshCoreViewModel internal constructor(
             transientMessage.value = "Connect a radio to add contacts"
             return
         }
-        viewModelScope.launch {
+        storageScope.launch {
             val row = db.discovered().get(selfKey.value, keyHex) ?: return@launch
             val name = row.name.ifBlank { keyHex.take(12) }
             val payload = hexToBytesOrNull(row.advertHex)
@@ -740,11 +755,11 @@ class MeshCoreViewModel internal constructor(
     }
 
     fun dismissDiscovered(keyHex: String) {
-        viewModelScope.launch { db.discovered().delete(selfKey.value, keyHex) }
+        storageScope.launch { db.discovered().delete(selfKey.value, keyHex) }
     }
 
     fun clearDiscovered() {
-        viewModelScope.launch { db.discovered().clear(selfKey.value) }
+        storageScope.launch { db.discovered().clear(selfKey.value) }
     }
 
     /**
@@ -767,11 +782,11 @@ class MeshCoreViewModel internal constructor(
                 collectedAt = it.collectedAt,
             )
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     val dbChannels: StateFlow<List<ChannelEntity>> = selfKey.flatMapLatest { key ->
         if (key.isEmpty()) flowOf(emptyList()) else db.channels().all(key)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * Each channel slot's kind, from its key (see ChannelKinds). A slot
@@ -791,7 +806,7 @@ class MeshCoreViewModel internal constructor(
                     }.toMap()
                 }
             }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+            .stateIn(storageScope, SharingStarted.Eagerly, emptyMap())
 
     /** Bumped when a private nickname changes, so [conversations] recomputes. */
     private val nicknameRevision = MutableStateFlow(0)
@@ -867,7 +882,7 @@ class MeshCoreViewModel internal constructor(
             }
         }
         rows.sortedByDescending { it.order }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * [conversations] as the current mode shows them: Simple mode leaves out
@@ -888,12 +903,12 @@ class MeshCoreViewModel internal constructor(
                 row.contactType,
             )
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     fun thread(kind: String, peerKey: String): StateFlow<List<MessageEntity>> =
         selfKey.flatMapLatest { key ->
             if (key.isEmpty()) flowOf(emptyList()) else db.messages().thread(key, kind, peerKey)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * The admin console for a node: CLI traffic only, ordered by local
@@ -904,23 +919,23 @@ class MeshCoreViewModel internal constructor(
         selfKey.flatMapLatest { key ->
             if (key.isEmpty()) flowOf(emptyList())
             else db.messages().cliThread(key, MessageRepository.KIND_DM, peerKey)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /** Newest-[limit] window of a thread, for paged scrollback. */
     fun threadPaged(kind: String, peerKey: String, limit: Int): StateFlow<List<MessageEntity>> =
         selfKey.flatMapLatest { key ->
             if (key.isEmpty()) flowOf(emptyList())
             else db.messages().threadPaged(key, kind, peerKey, limit)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     fun threadCount(kind: String, peerKey: String): StateFlow<Int> =
         selfKey.flatMapLatest { key ->
             if (key.isEmpty()) flowOf(0) else db.messages().threadCount(key, kind, peerKey)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+        }.stateIn(storageScope, SharingStarted.Eagerly, 0)
 
     /** Leave a thread marked unread (badge stays until next open). */
     fun markUnread(kind: String, peerKey: String) {
-        viewModelScope.launch {
+        storageScope.launch {
             val key = selfKey.value
             if (key.isEmpty()) return@launch
             markThreadClosed()
@@ -940,7 +955,7 @@ class MeshCoreViewModel internal constructor(
         svc.repository.activeThread = Inbox.threadKey(kind, peerKey)
         // Reading it IS dismissing it.
         svc.clearMessageNotification(kind, peerKey)
-        viewModelScope.launch {
+        storageScope.launch {
             val key = selfKey.value
             if (key.isEmpty()) return@launch
             if (kind == MessageRepository.KIND_CHANNEL) {
@@ -1042,7 +1057,7 @@ class MeshCoreViewModel internal constructor(
 
     fun sendChannelMessage(channelIndex: Int, text: String) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ts = System.currentTimeMillis() / 1000
             val selfName = svc.engine.selfInfo.value?.name ?: "me"
             // The frame timestamp and the content key must agree — the
@@ -1105,7 +1120,7 @@ class MeshCoreViewModel internal constructor(
      */
     fun resendMessage(messageId: Long) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val row = svc.repository.messageById(messageId) ?: return@launch
             svc.repository.deleteMessage(messageId)
             if (row.kind == MessageRepository.KIND_CHANNEL) {
@@ -1127,7 +1142,7 @@ class MeshCoreViewModel internal constructor(
      */
     fun sendReaction(messageId: Long, emoji: String) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val target = svc.repository.messageById(messageId) ?: return@launch
             val isChannel = target.kind == MessageRepository.KIND_CHANNEL
             val wire = svc.repository.reactionWireText(target, emoji, isChannel)
@@ -1158,7 +1173,7 @@ class MeshCoreViewModel internal constructor(
     /** Delete one message from this phone (nothing leaves the radio). */
     fun deleteMessage(messageId: Long) {
         val svc = _service.value ?: return
-        viewModelScope.launch { svc.repository.deleteMessage(messageId) }
+        storageScope.launch { svc.repository.deleteMessage(messageId) }
     }
 
     // ------------------------------------------------------------------
@@ -1168,7 +1183,7 @@ class MeshCoreViewModel internal constructor(
     fun removeContact(keyHex: String) {
         val svc = _service.value ?: return
         val key = hexToBytesOrNull(keyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             if (svc.engine.removeContact(key)) {
                 db.contacts().delete(selfKey.value, keyHex)
                 // Its neighbour table goes with it. Keeping the rows
@@ -1195,8 +1210,8 @@ class MeshCoreViewModel internal constructor(
      * decision, so favourites are safe by a rule that has tests rather
      * than by a filter written twice.
      */
-    suspend fun removeStaleNodes(olderThanDays: Int): String {
-        val svc = _service.value ?: return "Not connected to a radio."
+    suspend fun removeStaleNodes(olderThanDays: Int): String = storageSession.withSession {
+        val svc = _service.value ?: return@withSession "Not connected to a radio."
         val self = selfKey.value
         val sweep = StaleNodes.sweep(
             dbContacts.value,
@@ -1213,13 +1228,13 @@ class MeshCoreViewModel internal constructor(
             // than no lines.
             db.neighbours().clear(self, keyHex)
         }
-        return result.message
+        result.message
     }
 
     fun setFavourite(keyHex: String, favourite: Boolean) {
         val svc = _service.value ?: return
         val key = hexToBytesOrNull(keyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching { svc.engine.setFavourite(key, favourite) }.getOrDefault(false)
             if (!ok) transientMessage.value = "Radio rejected the change"
         }
@@ -1233,7 +1248,7 @@ class MeshCoreViewModel internal constructor(
     fun setContactTelemetryFlag(keyHex: String, flag: Int, enabled: Boolean) {
         val svc = _service.value ?: return
         val key = hexToBytesOrNull(keyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching { svc.engine.setContactFlag(key, flag, enabled) }
                 .getOrDefault(false)
             if (!ok) transientMessage.value = "Radio rejected the change"
@@ -1421,12 +1436,12 @@ class MeshCoreViewModel internal constructor(
                         ?.let { it to width }
                 }
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     fun pathHistory(keyHex: String): StateFlow<List<io.github.thatsfguy.meshcore.android.storage.PathHistoryEntity>> =
         selfKey.flatMapLatest { key ->
             if (key.isEmpty()) flowOf(emptyList()) else db.paths().forContact(key, keyHex)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
     /** Apply a routing mode; [pathHex] is required for Manual. */
     fun setRouting(
@@ -1443,7 +1458,7 @@ class MeshCoreViewModel internal constructor(
             transientMessage.value = "Enter at least one hop"
             return
         }
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching {
                 svc.engine.setRouting(key, mode, path ?: ByteArray(0))
             }.getOrDefault(false)
@@ -1466,14 +1481,14 @@ class MeshCoreViewModel internal constructor(
     }
 
     fun deletePath(keyHex: String, pathHex: String) {
-        viewModelScope.launch {
+        storageScope.launch {
             val key = selfKey.value
             if (key.isNotEmpty()) db.paths().delete(key, keyHex, pathHex)
         }
     }
 
     fun clearPathHistory(keyHex: String) {
-        viewModelScope.launch {
+        storageScope.launch {
             val key = selfKey.value
             if (key.isNotEmpty()) db.paths().clear(key, keyHex)
         }
@@ -1489,14 +1504,14 @@ class MeshCoreViewModel internal constructor(
      * without a contact it traced nothing in particular, which is why
      * it appeared to do nothing at all.
      */
-    suspend fun tracePath(keyHex: String? = null): io.github.thatsfguy.meshcore.protocol.TraceResult? {
-        val svc = _service.value ?: return null
+    suspend fun tracePath(keyHex: String? = null): io.github.thatsfguy.meshcore.protocol.TraceResult? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
         // Tag correlates the reply; any non-zero value works.
         val tag = (System.currentTimeMillis() and 0xFFFFFFFFL)
         val contact = keyHex?.let { svc.engine.contacts.value[it] }
         val path = contact?.storedPath ?: ByteArray(0)
         val width = deviceInfo.value?.pathHashByteWidth ?: 1
-        return runCatching { svc.engine.tracePath(tag, path, width) }.getOrNull()
+        runCatching { svc.engine.tracePath(tag, path, width) }.getOrNull()
     }
 
     /**
@@ -1506,12 +1521,12 @@ class MeshCoreViewModel internal constructor(
      * needs no contact record, which is what makes it useful for deciding
      * whether a heard repeater is worth adding at all.
      */
-    suspend fun ping(keyHex: String): Ping.Outcome {
+    suspend fun ping(keyHex: String): Ping.Outcome = storageSession.withSession {
         val svc = _service.value
-            ?: return Ping.Outcome.CannotSend("Not connected to a radio.")
+            ?: return@withSession Ping.Outcome.CannotSend("Not connected to a radio.")
         val width = deviceInfo.value?.pathHashByteWidth ?: 1
         val path = Ping.path(keyHex, width)
-            ?: return Ping.Outcome.CannotSend(
+            ?: return@withSession Ping.Outcome.CannotSend(
                 if (width in Ping.TRACE_WIDTHS) {
                     "This node's key is not usable."
                 } else {
@@ -1522,19 +1537,19 @@ class MeshCoreViewModel internal constructor(
         val tag = (System.currentTimeMillis() and 0xFFFFFFFFL)
         val started = System.currentTimeMillis()
         val result = runCatching { svc.engine.tracePath(tag, path, width) }.getOrNull()
-        return Ping.outcome(result, Ping.hashHex(path), System.currentTimeMillis() - started)
+        Ping.outcome(result, Ping.hashHex(path), System.currentTimeMillis() - started)
             .also { if (it is Ping.Outcome.Reached) recordReachProof(keyHex) }
     }
 
     /** The connected radio's own signal stats; null when not connected or silent. */
-    suspend fun radioStats(): io.github.thatsfguy.meshcore.engine.MeshCoreEngine.Stats? {
-        val svc = _service.value ?: return null
-        return runCatching { svc.engine.getRadioStats() }.getOrNull()
+    suspend fun radioStats(): io.github.thatsfguy.meshcore.engine.MeshCoreEngine.Stats? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
+        runCatching { svc.engine.getRadioStats() }.getOrNull()
     }
 
     fun resetPath(keyHex: String) {
         val key = hexToBytesOrNull(keyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = _service.value?.engine?.resetPath(key) ?: false
             transientMessage.value = if (ok) "Path reset" else "Path reset failed"
         }
@@ -1543,7 +1558,7 @@ class MeshCoreViewModel internal constructor(
     fun renameContact(contact: ContactEntity, newName: String) {
         val svc = _service.value ?: return
         val key = hexToBytesOrNull(contact.keyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             // The shared engine rewrites the record with the contact's OWN
             // advert timestamp. This used to pass the phone's clock, which
             // future-stamps the record: the firmware then drops the node's
@@ -1562,13 +1577,13 @@ class MeshCoreViewModel internal constructor(
      * mainstream MeshCore app emits and scans. Built from local state, so
      * sharing works whether or not the radio answers right now.
      */
-    suspend fun selfShareUri(): String? {
-        val info = selfInfo.value ?: return null
-        val key = info.publicKeyHex.ifBlank { return null }
+    suspend fun selfShareUri(): String? = storageSession.withSession {
+        val info = selfInfo.value ?: return@withSession null
+        val key = info.publicKeyHex.ifBlank { return@withSession null }
         // Showing or sending your code is an invitation: whoever adds it can
         // answer on a shared channel, and that answer should add them here.
         prefs.dmRequestsOutstanding = prefs.dmRequestsOutstanding.sharedLink(nowSec())
-        return ShareUri.encodeContact(
+        ShareUri.encodeContact(
             name = info.name,
             pubKeyHex = key,
             type = Codes.ADV_TYPE_CHAT,
@@ -1621,7 +1636,7 @@ class MeshCoreViewModel internal constructor(
     fun confirmRadioConfig(config: ShareUri.Decoded.RadioConfig, pickedRegion: String? = null) {
         pendingRadioConfig.value = null
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             // Shared since 2026-11-18: each step's answer is checked, so a
             // refused retune is no longer reported as "Applied".
             transientMessage.value = io.github.thatsfguy.meshcore.messaging.RadioRetune.over(svc.engine)
@@ -1725,7 +1740,7 @@ class MeshCoreViewModel internal constructor(
     private val dmHandledRevision = MutableStateFlow(0)
     val dmRequestsHandled: StateFlow<io.github.thatsfguy.meshcore.presentation.DmRequest.Handled> = dmHandledRevision
         .map { prefs.dmRequestsHandled }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, prefs.dmRequestsHandled)
+        .stateIn(storageScope, SharingStarted.Eagerly, prefs.dmRequestsHandled)
 
     /** Our own public key, for deciding whether a request is to us. */
     val selfKeyHex: StateFlow<String> get() = selfKey
@@ -1763,7 +1778,7 @@ class MeshCoreViewModel internal constructor(
             transientMessage.value = "Can't answer a request from that name"
             return
         }
-        viewModelScope.launch {
+        storageScope.launch {
             val name = requesterName.trim()
             val known = svc.engine.contacts.value.containsKey(requesterKeyHex.trim().lowercase())
             if (!known) {
@@ -1836,7 +1851,7 @@ class MeshCoreViewModel internal constructor(
     }
 
     init {
-        viewModelScope.launch {
+        storageScope.launch {
             engineState.collect { state ->
                 if (state == EngineState.Ready) linkInbox.onReady()?.let(::importScannedCode)
             }
@@ -1848,7 +1863,7 @@ class MeshCoreViewModel internal constructor(
         val svc = _service.value ?: return
         pendingContactCard.value = null
         val key = hexToBytesOrNull(card.pubKeyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching {
                 svc.engine.addContactFromCard(key, card.name, card.type)
             }.getOrDefault(false)
@@ -1934,7 +1949,7 @@ class MeshCoreViewModel internal constructor(
 
     private fun addChannelWithKey(name: String, psk: ByteArray, regionScope: String = "") {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             // Joining is idempotent, and keyed on the SECRET rather than
             // the name — the key is the channel; the name is a local
             // label. Without this, scanning a code you already hold
@@ -2027,7 +2042,7 @@ class MeshCoreViewModel internal constructor(
             transientMessage.value = "PSK must be 32 hex characters"
             return
         }
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching { svc.engine.setChannel(index, name, psk) }.getOrDefault(false)
             transientMessage.value = if (ok) "Channel updated" else "Channel write failed"
         }
@@ -2035,7 +2050,7 @@ class MeshCoreViewModel internal constructor(
 
     fun deleteChannel(index: Int) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching { svc.engine.clearChannel(index) }.getOrDefault(false)
             if (ok) {
                 // Everything keyed by SLOT goes with the slot — messages,
@@ -2052,12 +2067,12 @@ class MeshCoreViewModel internal constructor(
     }
 
     /** PSK hex for the channel editor (unsealed on demand, never cached). */
-    suspend fun channelPskHex(channel: ChannelEntity): String? {
-        val svc = _service.value ?: return null
+    suspend fun channelPskHex(channel: ChannelEntity): String? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
         // Prefer live engine state; fall back to unsealing the DB row.
-        svc.engine.channels.value.firstOrNull { it.index == channel.idx }?.let { return it.pskHex }
-        if (channel.pskSealed.isEmpty()) return null // never sealed — see persistChannel
-        return svc.secrets.unsealPsk(channel.pskSealed)?.toHex()
+        svc.engine.channels.value.firstOrNull { it.index == channel.idx }?.let { return@withSession it.pskHex }
+        if (channel.pskSealed.isEmpty()) return@withSession null // never sealed — see persistChannel
+        svc.secrets.unsealPsk(channel.pskSealed)?.toHex()
     }
 
     /**
@@ -2068,7 +2083,7 @@ class MeshCoreViewModel internal constructor(
      */
     fun joinCommunity(qrJson: String) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             try {
                 val json = JSONObject(qrJson)
                 require(json.optString("type") == "meshcore_community") { "Not a community code" }
@@ -2168,7 +2183,7 @@ class MeshCoreViewModel internal constructor(
      * [LoginOutcome].
      */
     fun repeaterLogin(keyHex: String, password: String, savePassword: Boolean) {
-        viewModelScope.launch {
+        storageScope.launch {
             val result = performLogin(keyHex, password, savePassword)
             // A guard that stopped this before it reached the radio has
             // already said why, in the dialog, next to the button that
@@ -2314,15 +2329,16 @@ class MeshCoreViewModel internal constructor(
      * different key, and dropping that silently would look like the
      * keystore had lost it.
      */
-    suspend fun savedLoginPassword(keyHex: String): String? =
+    suspend fun savedLoginPassword(keyHex: String): String? = storageSession.withSession {
         _service.value?.secrets?.let { s ->
             s.loginPassword(keyHex) ?: s.loginPassword(keyHex, guest = true)
         }
+    }
 
     fun sendCli(keyHex: String, command: String) {
         val svc = _service.value ?: return
         val key = hexToBytesOrNull(keyHex) ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             // The console row is durable, so secrets in the stored copy
             // are redacted — the clear text exists only in the outbound
             // frame. Secrets, not addresses: the thread is read back for
@@ -2341,7 +2357,7 @@ class MeshCoreViewModel internal constructor(
     fun requestRepeaterStatus(keyHex: String) {
         val svc = _service.value ?: return
         val key = hexToBytesOrNull(keyHex) ?: return
-        viewModelScope.launch { runCatching { svc.engine.requestStatus(key) } }
+        storageScope.launch { runCatching { svc.engine.requestStatus(key) } }
     }
 
     /**
@@ -2408,10 +2424,10 @@ class MeshCoreViewModel internal constructor(
         return result
     }
 
-    suspend fun repeaterStatus(keyHex: String): io.github.thatsfguy.meshcore.protocol.RepeaterStatus? {
-        val svc = _service.value ?: return null
-        val key = hexToBytesOrNull(keyHex) ?: return null
-        return try {
+    suspend fun repeaterStatus(keyHex: String): io.github.thatsfguy.meshcore.protocol.RepeaterStatus? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession null
+        try {
             withPathRecovery(keyHex) {
                 svc.engine.repeaterStatus(key) { markInFlight(keyHex, it) }
             }
@@ -2435,10 +2451,10 @@ class MeshCoreViewModel internal constructor(
      * air only when the cheaper repairs have failed. A chat node is
      * asked once, since it has neither a client table nor a sign-in.
      */
-    suspend fun fetchTelemetry(keyHex: String, contactType: Int): TelemetryFetch {
-        val svc = _service.value ?: return TelemetryFetch.NotConnected
+    suspend fun fetchTelemetry(keyHex: String, contactType: Int): TelemetryFetch = storageSession.withSession {
+        val svc = _service.value ?: return@withSession TelemetryFetch.NotConnected
         val key = hexToBytesOrNull(keyHex)
-            ?: return TelemetryFetch.NoAnswer(clientTable = false)
+            ?: return@withSession TelemetryFetch.NoAnswer(clientTable = false)
         val gated = TelemetryFetch.usesClientTable(contactType)
         val readings = try {
             withPathRecovery(keyHex, requireSession = !gated) {
@@ -2449,7 +2465,7 @@ class MeshCoreViewModel internal constructor(
         } finally {
             markInFlight(keyHex, null)
         }
-        return if (readings == null) {
+        if (readings == null) {
             TelemetryFetch.NoAnswer(clientTable = gated)
         } else {
             recordReachProof(keyHex)
@@ -2459,10 +2475,10 @@ class MeshCoreViewModel internal constructor(
 
     /** Awaitable CLI round-trip for the form-based remote settings:
      *  sends [command] and returns the node's text reply (or null). */
-    suspend fun cliQuery(keyHex: String, command: String): String? {
-        val svc = _service.value ?: return null
-        val key = hexToBytesOrNull(keyHex) ?: return null
-        return runCatching { svc.engine.sendCliAndAwaitReply(key, command) }.getOrNull()
+    suspend fun cliQuery(keyHex: String, command: String): String? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession null
+        runCatching { svc.engine.sendCliAndAwaitReply(key, command) }.getOrNull()
     }
 
     // ------------------------------------------------------------------
@@ -2490,7 +2506,7 @@ class MeshCoreViewModel internal constructor(
      */
     fun applyRadioPreset(preset: io.github.thatsfguy.meshcore.protocol.RadioPresets.Preset) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             transientMessage.value = io.github.thatsfguy.meshcore.messaging.RadioRetune.over(svc.engine)
                 .applyPreset(preset).message
         }
@@ -2501,25 +2517,25 @@ class MeshCoreViewModel internal constructor(
 
     val autoAddFlags: StateFlow<Int?> = _service.flatMapLatest {
         it?.engine?.autoAddFlags ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     val customVars: StateFlow<Map<String, String>> = _service.flatMapLatest {
         it?.engine?.customVars ?: flowOf(emptyMap())
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    }.stateIn(storageScope, SharingStarted.Eagerly, emptyMap())
 
     val radioDefaultScope: StateFlow<io.github.thatsfguy.meshcore.protocol.RadioDefaultScope> =
         _service.flatMapLatest {
             it?.engine?.radioDefaultScope
                 ?: flowOf(io.github.thatsfguy.meshcore.protocol.RadioDefaultScope.NotRead)
         }.stateIn(
-            viewModelScope,
+            storageScope,
             SharingStarted.Eagerly,
             io.github.thatsfguy.meshcore.protocol.RadioDefaultScope.NotRead,
         )
 
     val floodScopeRegion: StateFlow<String?> = _service.flatMapLatest {
         it?.engine?.floodScopeRegion ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     fun setOtherParams(telemetryFlags: Int, advertLocPolicy: Int, multiAcks: Int) =
         deviceAction("Policies updated") {
@@ -2550,7 +2566,7 @@ class MeshCoreViewModel internal constructor(
      */
     val floodScopeStuck: StateFlow<String?> = _service.flatMapLatest {
         it?.engine?.floodScopeStuck ?: flowOf(null)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(storageScope, SharingStarted.Eagerly, null)
 
     /**
      * A repeater's one-hop neighbours, each resolved against known
@@ -2559,9 +2575,9 @@ class MeshCoreViewModel internal constructor(
     suspend fun repeaterNeighbours(
         keyHex: String,
         offset: Int = 0,
-    ): io.github.thatsfguy.meshcore.protocol.Neighbours.Table? {
-        val svc = _service.value ?: return null
-        val key = hexToBytesOrNull(keyHex) ?: return null
+    ): io.github.thatsfguy.meshcore.protocol.Neighbours.Table? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession null
         val request = io.github.thatsfguy.meshcore.protocol.Neighbours.Request(offset = offset)
         val table = try {
             withPathRecovery(keyHex) {
@@ -2571,7 +2587,7 @@ class MeshCoreViewModel internal constructor(
             markInFlight(keyHex, null)
         }
         if (table != null) recordNeighbours(keyHex, table)
-        return table
+        table
     }
 
     /**
@@ -2638,8 +2654,8 @@ class MeshCoreViewModel internal constructor(
      * when the cap does bite, the outcome says "x of y", never a bare
      * count that would read as the whole table.
      */
-    suspend fun collectNeighbours(keyHex: String): NeighbourFetch {
-        _service.value ?: return NeighbourFetch.NotConnected
+    suspend fun collectNeighbours(keyHex: String): NeighbourFetch = storageSession.withSession {
+        _service.value ?: return@withSession NeighbourFetch.NotConnected
         val session = _adminSessions.value[keyHex] ?: AdminSession.None
         if (!session.signedIn) {
             val saved = savedLoginPassword(keyHex)
@@ -2649,7 +2665,7 @@ class MeshCoreViewModel internal constructor(
                 // turns a password down replies with nothing at all, so
                 // "refused" and "out of reach" are the same silence and
                 // only the node's having spoken can tell them apart.
-                return NeighbourFetch.SignInRefused(
+                return@withSession NeighbourFetch.SignInRefused(
                     blank = saved.isNullOrEmpty(),
                     answered = login.answered,
                 )
@@ -2660,29 +2676,30 @@ class MeshCoreViewModel internal constructor(
         var offset = 0
         repeat(NEIGHBOUR_PAGE_LIMIT) {
             val table = repeaterNeighbours(keyHex, offset)
-                ?: return if (offset == 0) {
+                ?: return@withSession if (offset == 0) {
                     NeighbourFetch.NoAnswer
                 } else {
                     NeighbourFetch.Collected(stored, total)
                 }
-            if (table.isEmptyButNotEmpty) return NeighbourFetch.Rejected(table.total)
+            if (table.isEmptyButNotEmpty) return@withSession NeighbourFetch.Rejected(table.total)
             stored += table.entries.size
             total = table.total
             offset = table.nextOffset
             if (!table.isPartial || table.entries.isEmpty()) {
-                return NeighbourFetch.Collected(stored, total)
+                return@withSession NeighbourFetch.Collected(stored, total)
             }
         }
-        return NeighbourFetch.Collected(stored, total)
+        NeighbourFetch.Collected(stored, total)
     }
 
     /** True when this node has a password sealed in the keystore. */
-    suspend fun hasSavedLoginPassword(keyHex: String): Boolean =
+    suspend fun hasSavedLoginPassword(keyHex: String): Boolean = storageSession.withSession {
         !savedLoginPassword(keyHex).isNullOrEmpty()
+    }
 
     /** Forget a repeater's stored neighbour table. */
     fun forgetNeighbours(keyHex: String) {
-        viewModelScope.launch { db.neighbours().clear(selfKey.value, keyHex) }
+        storageScope.launch { db.neighbours().clear(selfKey.value, keyHex) }
     }
 
     /**
@@ -2700,10 +2717,10 @@ class MeshCoreViewModel internal constructor(
      * Admin only: it goes through the node's admin CLI. Returns false
      * when the node did not take the command.
      */
-    suspend fun probeNeighbours(keyHex: String): Boolean {
-        val svc = _service.value ?: return false
-        val key = hexToBytesOrNull(keyHex) ?: return false
-        return runCatching {
+    suspend fun probeNeighbours(keyHex: String): Boolean = storageSession.withSession {
+        val svc = _service.value ?: return@withSession false
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession false
+        runCatching {
             svc.engine.sendCliCommand(key, "discover.neighbors") != null
         }.getOrDefault(false)
     }
@@ -2717,10 +2734,10 @@ class MeshCoreViewModel internal constructor(
      */
     suspend fun repeaterAccessList(
         keyHex: String,
-    ): List<io.github.thatsfguy.meshcore.protocol.AccessList.BinEntry>? {
-        val svc = _service.value ?: return null
-        val key = hexToBytesOrNull(keyHex) ?: return null
-        return try {
+    ): List<io.github.thatsfguy.meshcore.protocol.AccessList.BinEntry>? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession null
+        try {
             withPathRecovery(keyHex) {
                 svc.engine.requestAccessList(key) { markInFlight(keyHex, it) }
             }
@@ -2736,10 +2753,10 @@ class MeshCoreViewModel internal constructor(
      */
     suspend fun repeaterOwnerInfo(
         keyHex: String,
-    ): io.github.thatsfguy.meshcore.protocol.OwnerInfo.Reply? {
-        val svc = _service.value ?: return null
-        val key = hexToBytesOrNull(keyHex) ?: return null
-        return try {
+    ): io.github.thatsfguy.meshcore.protocol.OwnerInfo.Reply? = storageSession.withSession {
+        val svc = _service.value ?: return@withSession null
+        val key = hexToBytesOrNull(keyHex) ?: return@withSession null
+        try {
             withPathRecovery(keyHex) {
                 svc.engine.requestOwnerInfo(key) { markInFlight(keyHex, it) }
             }
@@ -2757,12 +2774,12 @@ class MeshCoreViewModel internal constructor(
      */
     suspend fun repeaterFloodRegions(
         keyHex: String,
-    ): FloodRegionsAsk {
-        val svc = _service.value ?: return FloodRegionsAsk.NoAnswer
+    ): FloodRegionsAsk = storageSession.withSession {
+        val svc = _service.value ?: return@withSession FloodRegionsAsk.NoAnswer
         val contact = svc.engine.contacts.value.values.firstOrNull { it.publicKeyHex == keyHex }
-            ?: return FloodRegionsAsk.NoRoute
+            ?: return@withSession FloodRegionsAsk.NoRoute
         val route = io.github.thatsfguy.meshcore.presentation.floodRegionsRoute(contact.pathLen)
-            ?: return FloodRegionsAsk.NoRoute
+            ?: return@withSession FloodRegionsAsk.NoRoute
         val list = runCatching {
             svc.engine.requestFloodRegions(
                 contact.publicKey,
@@ -2771,7 +2788,7 @@ class MeshCoreViewModel internal constructor(
                 replyPathHashWidth = route.hashWidth,
             )
         }.getOrNull()
-        return list?.let { FloodRegionsAsk.Answered(it) } ?: FloodRegionsAsk.NoAnswer
+        list?.let { FloodRegionsAsk.Answered(it) } ?: FloodRegionsAsk.NoAnswer
     }
 
     /** Names a neighbour prefix could belong to — plural stays plural. */
@@ -2795,16 +2812,16 @@ class MeshCoreViewModel internal constructor(
      * byte the fallback for that (the firmware default,
      * `path_hash_mode` = 0).
      */
-    suspend fun repeaterPathHashWidth(repeaterKeyHex: String): Int {
+    suspend fun repeaterPathHashWidth(repeaterKeyHex: String): Int = storageSession.withSession {
         val reply = cliQuery(repeaterKeyHex, "get ${CliIds.PATH_HASH_MODE}")
         val mode = reply
             ?.let { io.github.thatsfguy.meshcore.protocol.CliReplies.extractGetValue(it) }
             ?.trim()?.toIntOrNull()
             ?.takeIf { io.github.thatsfguy.meshcore.protocol.PathHashMode.isValid(it) }
         if (mode != null) {
-            return io.github.thatsfguy.meshcore.protocol.PathHashMode.bytesFor(mode)
+            return@withSession io.github.thatsfguy.meshcore.protocol.PathHashMode.bytesFor(mode)
         }
-        return deviceInfo.value?.pathHashByteWidth?.takeIf { it in 1..4 } ?: 1
+        deviceInfo.value?.pathHashByteWidth?.takeIf { it in 1..4 } ?: 1
     }
 
     /**
@@ -2883,9 +2900,9 @@ class MeshCoreViewModel internal constructor(
      * SHA-512s and scalar multiplications in the worst case, and the one
      * thing this screen must not do is stall while it decides.
      */
-    suspend fun generateIdentityKey(widthBytes: Int): IdentityKeygen.Outcome? {
+    suspend fun generateIdentityKey(widthBytes: Int): IdentityKeygen.Outcome? = storageSession.withSession {
         val known = knownNodes()
-        return withContext(Dispatchers.Default) {
+        withContext(Dispatchers.Default) {
             IdentityKeygen.generate(crypto, widthBytes, known)
         }
     }
@@ -2942,16 +2959,16 @@ class MeshCoreViewModel internal constructor(
      * and NOT stored, logged or cached — the diagnostics log already
      * redacts `prv.key`, and this keeps it out of everything else.
      */
-    suspend fun readIdentityKey(repeaterKeyHex: String): String? {
+    suspend fun readIdentityKey(repeaterKeyHex: String): String? = storageSession.withSession {
         val reply = cliQuery(
             repeaterKeyHex,
             io.github.thatsfguy.meshcore.protocol.IdentityKey.getCommand(),
-        ) ?: return null
+        ) ?: return@withSession null
         // Firmware answers "> <hex>"; hand back only something that
         // actually looks like a key, so a "??:" error isn't displayed as
         // if it were one.
         val value = io.github.thatsfguy.meshcore.protocol.CliReplies.extractGetValue(reply)
-        return io.github.thatsfguy.meshcore.protocol.IdentityKey.canonicalHex(value)
+        io.github.thatsfguy.meshcore.protocol.IdentityKey.canonicalHex(value)
     }
 
     /**
@@ -2984,24 +3001,24 @@ class MeshCoreViewModel internal constructor(
         newKeyHex: String,
         reboot: Boolean,
         progress: (String) -> Unit = {},
-    ): RekeyFlow.Report {
+    ): RekeyFlow.Report = storageSession.withSession {
         progress("Sending the new key…")
         val command = runCatching {
             io.github.thatsfguy.meshcore.protocol.IdentityKey.setCommand(crypto, newKeyHex)
-        }.getOrElse { return RekeyFlow.Report(refusal = "Refused: ${it.message}") }
+        }.getOrElse { return@withSession RekeyFlow.Report(refusal = "Refused: ${it.message}") }
 
         val reply = cliQuery(repeaterKeyHex, command)
         val parsed = io.github.thatsfguy.meshcore.protocol.IdentityKey.parseRekeyReply(reply)
         val newKey = when (parsed) {
             is IdentityKey.RekeyReply.Accepted -> parsed.newPublicKeyHex
             is IdentityKey.RekeyReply.Refused ->
-                return RekeyFlow.Report(refusal = "The node refused the key: ${parsed.text}")
+                return@withSession RekeyFlow.Report(refusal = "The node refused the key: ${parsed.text}")
             is IdentityKey.RekeyReply.Unrecognised ->
-                return RekeyFlow.Report(
+                return@withSession RekeyFlow.Report(
                     refusal = "The node answered something this app does not recognise, so " +
                         "nothing has been assumed: ${parsed.text}",
                 )
-            IdentityKey.RekeyReply.NoAnswer -> return RekeyFlow.Report()
+            IdentityKey.RekeyReply.NoAnswer -> return@withSession RekeyFlow.Report()
         }
 
         // The check is only possible for a key whose public half this
@@ -3011,25 +3028,25 @@ class MeshCoreViewModel internal constructor(
         val expected = io.github.thatsfguy.meshcore.protocol.IdentityKey
             .canonicalSeedHex(newKeyHex)?.let { publicKeyFor(it) }
         if (expected != null && !expected.equals(newKey, ignoreCase = true)) {
-            return RekeyFlow.Report(newPublicKeyHex = newKey, mismatchedWith = expected)
+            return@withSession RekeyFlow.Report(newPublicKeyHex = newKey, mismatchedWith = expected)
         }
 
         progress("Adding the new identity to this radio…")
         val adopted = adoptNewIdentity(repeaterKeyHex, newKey)
         if (!reboot) {
-            return RekeyFlow.Report(newPublicKeyHex = newKey, adopted = adopted)
+            return@withSession RekeyFlow.Report(newPublicKeyHex = newKey, adopted = adopted)
         }
 
         progress("Restarting the node…")
         val sent = rebootRepeater(repeaterKeyHex)
         if (!sent) {
-            return RekeyFlow.Report(
+            return@withSession RekeyFlow.Report(
                 newPublicKeyHex = newKey,
                 adopted = adopted,
                 rebootRequested = true,
             )
         }
-        return RekeyFlow.Report(
+        RekeyFlow.Report(
             newPublicKeyHex = newKey,
             adopted = adopted,
             rebootRequested = true,
@@ -3047,10 +3064,10 @@ class MeshCoreViewModel internal constructor(
      * seconds to learn nothing and would present the expected silence as
      * a timeout.
      */
-    suspend fun rebootRepeater(repeaterKeyHex: String): Boolean {
-        val svc = _service.value ?: return false
-        val key = hexToBytesOrNull(repeaterKeyHex) ?: return false
-        return runCatching {
+    suspend fun rebootRepeater(repeaterKeyHex: String): Boolean = storageSession.withSession {
+        val svc = _service.value ?: return@withSession false
+        val key = hexToBytesOrNull(repeaterKeyHex) ?: return@withSession false
+        runCatching {
             svc.engine.sendCliCommand(
                 key,
                 io.github.thatsfguy.meshcore.protocol.IdentityKey.REBOOT_COMMAND,
@@ -3160,12 +3177,12 @@ class MeshCoreViewModel internal constructor(
     /** Public keys whose direct messages are dropped — a real block. */
     val blockedKeys: StateFlow<List<String>> = blockRevision
         .map { prefs.blockedKeys.sorted() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, prefs.blockedKeys.sorted())
+        .stateIn(storageScope, SharingStarted.Eagerly, prefs.blockedKeys.sorted())
 
     /** Channel sender names hidden — a noise filter, NOT a block. */
     val filteredChannelNames: StateFlow<List<String>> = blockRevision
         .map { prefs.filteredChannelNames.sorted() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, prefs.filteredChannelNames.sorted())
+        .stateIn(storageScope, SharingStarted.Eagerly, prefs.filteredChannelNames.sorted())
 
     fun isBlocked(keyHex: String): Boolean = prefs.isKeyBlocked(keyHex)
 
@@ -3211,10 +3228,10 @@ class MeshCoreViewModel internal constructor(
      */
     suspend fun channelSenders(
         channelIndex: Int,
-    ): List<io.github.thatsfguy.meshcore.android.storage.ChannelSender> {
+    ): List<io.github.thatsfguy.meshcore.android.storage.ChannelSender> = storageSession.withSession {
         val key = selfKeyHex()
-        if (key.isEmpty()) return emptyList()
-        return runCatching {
+        if (key.isEmpty()) return@withSession emptyList()
+        runCatching {
             db.messages().channelSenders(key, channelIndex.toString())
         }.getOrDefault(emptyList())
     }
@@ -3225,10 +3242,10 @@ class MeshCoreViewModel internal constructor(
      * entries; a prefix that matches more than one contact yields all
      * of them, and the caller shows the ambiguity rather than picking.
      */
-    suspend fun discoverNodes(): List<ContactEntity> {
-        val svc = _service.value ?: return emptyList()
-        if (engineState.value != EngineState.Ready) return emptyList()
-        return runCatching {
+    suspend fun discoverNodes(): List<ContactEntity> = storageSession.withSession {
+        val svc = _service.value ?: return@withSession emptyList()
+        if (engineState.value != EngineState.Ready) return@withSession emptyList()
+        runCatching {
             val prefixes = svc.engine.discoverNodePrefixes()
             val known = dbContacts.value
             prefixes.flatMap { p -> NodeDiscovery.matching(p, known) { it.keyHex } }
@@ -3239,9 +3256,9 @@ class MeshCoreViewModel internal constructor(
     // --- Retention + purge (PARITY §1, §3) ---
 
     /** Run the retention sweep now; returns rows removed. */
-    suspend fun applyRetentionNow(): Int {
-        val svc = _service.value ?: return 0
-        return runCatching {
+    suspend fun applyRetentionNow(): Int = storageSession.withSession {
+        val svc = _service.value ?: return@withSession 0
+        runCatching {
             svc.repository.applyRetention(prefs.retentionPolicy, prefs.channelRetentions())
         }.getOrDefault(0)
     }
@@ -3250,10 +3267,10 @@ class MeshCoreViewModel internal constructor(
      * Delete this phone's copy of everything. [alsoSecrets] additionally
      * clears the Keystore-sealed material. Never touches the radio.
      */
-    suspend fun purgeLocalData(alsoSecrets: Boolean): String {
-        val svc = _service.value ?: return "Not connected — nothing to purge against."
+    suspend fun purgeLocalData(alsoSecrets: Boolean): String = storageSession.withSession {
+        val svc = _service.value ?: return@withSession "Not connected — nothing to purge against."
         val counts = runCatching { svc.repository.purgeLocal() }
-            .getOrElse { return "Purge failed: ${it.message}" }
+            .getOrElse { return@withSession "Purge failed: ${it.message}" }
 
         // Local-only preference state that mirrors the same history.
         prefs.pinnedThreads = emptySet()
@@ -3262,7 +3279,7 @@ class MeshCoreViewModel internal constructor(
         if (alsoSecrets) prefs.clearAllSealed()
         regionRevision.value++
 
-        return io.github.thatsfguy.meshcore.presentation.Purge.result(counts.messages, counts.contacts, counts.channels, alsoSecrets)
+        io.github.thatsfguy.meshcore.presentation.Purge.result(counts.messages, counts.contacts, counts.channels, alsoSecrets)
     }
 
     // --- Config backup / restore (PARITY §1) ---
@@ -3291,16 +3308,18 @@ class MeshCoreViewModel internal constructor(
     fun selfKeyHex(): String = selfInfo.value?.publicKeyHex.orEmpty()
 
     /** Render a backup; null on failure. [passphrase] null = no secrets. */
-    suspend fun buildBackup(passphrase: String?): String? = runCatching {
-        backupRepo.export(
-            selfKeyHex = selfKeyHex(),
-            appVersion = appVersionName(),
-            nowSeconds = nowSeconds(),
-            passphrase = passphrase,
-        )
-    }.getOrNull()
+    suspend fun buildBackup(passphrase: String?): String? = storageSession.withSession {
+        runCatching {
+            backupRepo.export(
+                selfKeyHex = selfKeyHex(),
+                appVersion = appVersionName(),
+                nowSeconds = nowSeconds(),
+                passphrase = passphrase,
+            )
+        }.getOrNull()
+    }
 
-    suspend fun writeBackupFile(uri: android.net.Uri, text: String): String =
+    suspend fun writeBackupFile(uri: android.net.Uri, text: String): String = storageSession.withSession {
         withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 getApplication<Application>().contentResolver.openOutputStream(uri)?.use {
@@ -3309,9 +3328,10 @@ class MeshCoreViewModel internal constructor(
                 "Backup written."
             }.getOrElse { "Backup failed: ${it.message}" }
         }
+    }
 
     /** Read and parse a picked file; null when it isn't a backup. */
-    suspend fun readBackupFile(uri: android.net.Uri): ConfigBackup.Parsed? =
+    suspend fun readBackupFile(uri: android.net.Uri): ConfigBackup.Parsed? = storageSession.withSession {
         withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 val bytes = getApplication<Application>().contentResolver
@@ -3331,15 +3351,16 @@ class MeshCoreViewModel internal constructor(
                 ConfigBackup.decode(bytes.decodeToString())
             }.getOrNull()
         }
+    }
 
     suspend fun applyBackup(
         parsed: ConfigBackup.Parsed,
         options: io.github.thatsfguy.meshcore.android.storage.ConfigBackupRepository.ApplyOptions,
         passphrase: String?,
-    ): String {
+    ): String = storageSession.withSession {
         val result = runCatching {
             backupRepo.apply(parsed, options, passphrase, currentSelfKeyHex = selfKey.value)
-        }.getOrElse { return "Restore failed: ${it.message}" }
+        }.getOrElse { return@withSession "Restore failed: ${it.message}" }
 
         // Radio-side writes happen here, one at a time, because they go
         // through the same serialised command queue as everything else.
@@ -3375,7 +3396,7 @@ class MeshCoreViewModel internal constructor(
         }
         regionRevision.value++
 
-        return buildString {
+        buildString {
             append("Restored: ${result.settingsRestored} setting(s)")
             if (result.regionsRestored > 0) append(", ${result.regionsRestored} region(s)")
             if (result.secretsRestored > 0) append(", ${result.secretsRestored} secret(s)")
@@ -3406,12 +3427,12 @@ class MeshCoreViewModel internal constructor(
     /** Locally known region names, canonical and sorted. */
     val regions: StateFlow<List<String>> = regionRevision
         .map { prefs.regions }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, prefs.regions)
+        .stateIn(storageScope, SharingStarted.Eagerly, prefs.regions)
 
     /** Channel slot → region, for the slots that carry one. */
     val channelRegions: StateFlow<Map<Int, String>> = regionRevision
         .map { prefs.channelRegions() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, prefs.channelRegions())
+        .stateIn(storageScope, SharingStarted.Eagerly, prefs.channelRegions())
 
     fun addRegion(name: String) {
         val added = prefs.addRegion(name)
@@ -3450,10 +3471,10 @@ class MeshCoreViewModel internal constructor(
         val asked: Int = 0,
     )
 
-    suspend fun discoverRegions(): RegionDiscovery {
-        val svc = _service.value ?: return RegionDiscovery()
-        if (engineState.value != EngineState.Ready) return RegionDiscovery()
-        return runCatching {
+    suspend fun discoverRegions(): RegionDiscovery = storageSession.withSession {
+        val svc = _service.value ?: return@withSession RegionDiscovery()
+        if (engineState.value != EngineState.Ready) return@withSession RegionDiscovery()
+        runCatching {
             val prefixes = svc.engine.discoverNodePrefixes()
             val contacts = svc.engine.contacts.value.values.filter { it.isRepeater }
             val targets = prefixes
@@ -3491,28 +3512,30 @@ class MeshCoreViewModel internal constructor(
 
     fun syncDeviceClock() = deviceAction("Radio clock synced") { it.syncDeviceClock() }
 
-    suspend fun deviceTime(): Long? = _service.value?.engine?.deviceTime()
+    suspend fun deviceTime(): Long? = storageSession.withSession {
+        _service.value?.engine?.deviceTime()
+    }
 
     // Awaitable queries for the settings query-on-expand pattern: each
     // returns once the radio answered (or timed out) so the section can
     // drop its loading spinner. No-ops when not connected.
-    suspend fun querySelfInfo() {
-        if (engineState.value != EngineState.Ready) return
+    suspend fun querySelfInfo(): Unit = storageSession.withSession {
+        if (engineState.value != EngineState.Ready) return@withSession
         runCatching { _service.value?.engine?.refreshSelfInfo() }
     }
 
-    suspend fun queryDeviceInfo() {
-        if (engineState.value != EngineState.Ready) return
+    suspend fun queryDeviceInfo(): Unit = storageSession.withSession {
+        if (engineState.value != EngineState.Ready) return@withSession
         runCatching { _service.value?.engine?.refreshDeviceInfo() }
     }
 
-    suspend fun queryAutoAddConfig() {
-        if (engineState.value != EngineState.Ready) return
+    suspend fun queryAutoAddConfig(): Unit = storageSession.withSession {
+        if (engineState.value != EngineState.Ready) return@withSession
         runCatching { _service.value?.engine?.requestAutoAddConfig() }
     }
 
-    suspend fun queryCustomVars() {
-        if (engineState.value != EngineState.Ready) return
+    suspend fun queryCustomVars(): Unit = storageSession.withSession {
+        if (engineState.value != EngineState.Ready) return@withSession
         runCatching { _service.value?.engine?.requestCustomVars() }
     }
 
@@ -3521,15 +3544,15 @@ class MeshCoreViewModel internal constructor(
      * `ChannelDatagramTool`). False when the radio is absent or the
      * frame would be refused; the caller says so rather than pretending.
      */
-    suspend fun sendChannelDatagram(channelIndex: Int, dataType: Int, payload: ByteArray): Boolean {
-        val svc = _service.value ?: return false
-        return runCatching {
+    suspend fun sendChannelDatagram(channelIndex: Int, dataType: Int, payload: ByteArray): Boolean = storageSession.withSession {
+        val svc = _service.value ?: return@withSession false
+        runCatching {
             svc.engine.sendChannelDatagram(channelIndex, dataType, payload)
         }.getOrDefault(false)
     }
 
     fun clearThread(kind: String, peerKey: String) {
-        viewModelScope.launch {
+        storageScope.launch {
             val key = selfKey.value
             if (key.isNotEmpty()) db.messages().clearThread(key, kind, peerKey)
         }
@@ -3541,7 +3564,7 @@ class MeshCoreViewModel internal constructor(
      * with it — which is not what "Clear console" offers to do.
      */
     fun clearCliThread(peerKey: String) {
-        viewModelScope.launch {
+        storageScope.launch {
             val key = selfKey.value
             if (key.isNotEmpty()) {
                 db.messages().clearCliThread(key, MessageRepository.KIND_DM, peerKey)
@@ -3588,7 +3611,7 @@ class MeshCoreViewModel internal constructor(
             transientMessage.value = "Not connected to a radio"
             return
         }
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching { svc.engine.setDevicePin(pin) }.getOrDefault(false)
             transientMessage.value = if (ok) {
                 "PIN changed. Forget this radio in Bluetooth settings, then pair again."
@@ -3604,7 +3627,7 @@ class MeshCoreViewModel internal constructor(
         }
 
     fun rebootRadio() {
-        viewModelScope.launch { _service.value?.engine?.reboot() }
+        storageScope.launch { _service.value?.engine?.reboot() }
         transientMessage.value = "Reboot sent"
     }
 
@@ -3613,7 +3636,7 @@ class MeshCoreViewModel internal constructor(
         action: suspend (io.github.thatsfguy.meshcore.engine.MeshCoreEngine) -> Boolean,
     ) {
         val svc = _service.value ?: return
-        viewModelScope.launch {
+        storageScope.launch {
             val ok = runCatching { action(svc.engine) }.getOrDefault(false)
             transientMessage.value = if (ok) successMessage else "Radio rejected the change"
         }

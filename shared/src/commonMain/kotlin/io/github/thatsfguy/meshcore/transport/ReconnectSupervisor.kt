@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -68,6 +70,7 @@ class ReconnectSupervisor(
     private val log: (String) -> Unit,
     /** Monotonic-enough millis; injectable so tests can use virtual time. */
     private val now: () -> Long,
+    private val connectionAllowed: () -> Boolean = { true },
 ) {
 
     private var job: Job? = null
@@ -89,6 +92,8 @@ class ReconnectSupervisor(
     private suspend fun run() {
         var failures = 0
         while (true) {
+            currentCoroutineContext().ensureActive()
+            if (!connectionAllowed()) throw CancellationException("Radio session closed")
             val transport = try {
                 build(ReconnectAttempt(failures))
             } catch (t: CancellationException) {
@@ -106,6 +111,8 @@ class ReconnectSupervisor(
             val watched = WriteWatchedTransport(transport)
             try {
                 onTransport(transport, watched)
+                currentCoroutineContext().ensureActive()
+                if (!connectionAllowed()) throw CancellationException("Radio session closed")
                 transport.connect()
                 upAt = now()
                 watched.arm()

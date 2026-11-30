@@ -151,39 +151,44 @@ class MainActivity : ComponentActivity() {
             val storage by storageGate.state.collectAsStateWithLifecycle()
             when (val current = storage) {
                 is StorageOpenState.Ready -> {
-                    // The default AndroidViewModel factory cannot construct this
-                    // VM: a validated database must be supplied explicitly.
-                    val factory = remember(current.value) {
-                        object : ViewModelProvider.Factory {
-                            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                                require(modelClass == MeshCoreViewModel::class.java)
-                                @Suppress("UNCHECKED_CAST")
-                                return MeshCoreViewModel(application, current.value) as T
+                    if (!current.value.active) {
+                        MeshCoreTheme { StorageUnavailableScreen(StorageOpenState.Locked, storageGate::retry) }
+                    } else {
+                        // The default AndroidViewModel factory cannot construct this
+                        // VM: a validated database must be supplied explicitly.
+                        val factory = remember(current.value) {
+                            object : ViewModelProvider.Factory {
+                                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                                    require(modelClass == MeshCoreViewModel::class.java)
+                                    @Suppress("UNCHECKED_CAST")
+                                    return MeshCoreViewModel(application, current.value) as T
+                                }
                             }
                         }
-                    }
-                    val vm: MeshCoreViewModel = viewModel(factory = factory)
-                    val owner = LocalLifecycleOwner.current
-                    DisposableEffect(owner, vm) {
-                        val observer = LifecycleEventObserver { _, event ->
-                            if (event == Lifecycle.Event.ON_RESUME) vm.ensureServiceStarted()
+                        val sessionOwner = storageGate.ownerFor(current.value)
+                        val vm: MeshCoreViewModel = viewModel(viewModelStoreOwner = sessionOwner, factory = factory)
+                        val owner = LocalLifecycleOwner.current
+                        DisposableEffect(owner, vm) {
+                            val observer = LifecycleEventObserver { _, event ->
+                                if (event == Lifecycle.Event.ON_RESUME) vm.ensureServiceStarted()
+                            }
+                            owner.lifecycle.addObserver(observer)
+                            onDispose { owner.lifecycle.removeObserver(observer) }
                         }
-                        owner.lifecycle.addObserver(observer)
-                        onDispose { owner.lifecycle.removeObserver(observer) }
-                    }
-                    LaunchedEffect(vm) {
-                        if (!BlePermissions.allGranted(this@MainActivity)) {
-                            permissionLauncher.launch(BlePermissions.required())
+                        LaunchedEffect(vm) {
+                            if (!BlePermissions.allGranted(this@MainActivity)) {
+                                permissionLauncher.launch(BlePermissions.required())
+                            }
                         }
+                        val theme by vm.prefs.themeFlow.collectAsStateWithLifecycle()
+                        MeshCoreTheme(
+                            darkTheme = when (theme) {
+                                "dark" -> true
+                                "light" -> false
+                                else -> androidx.compose.foundation.isSystemInDarkTheme()
+                            },
+                        ) { AppShell(vm, openThread, incomingLink) }
                     }
-                    val theme by vm.prefs.themeFlow.collectAsStateWithLifecycle()
-                    MeshCoreTheme(
-                        darkTheme = when (theme) {
-                            "dark" -> true
-                            "light" -> false
-                            else -> androidx.compose.foundation.isSystemInDarkTheme()
-                        },
-                    ) { AppShell(vm, openThread, incomingLink) }
                 }
                 else -> MeshCoreTheme {
                     StorageUnavailableScreen(storage, storageGate::retry)
@@ -242,8 +247,9 @@ private fun StorageUnavailableScreen(state: StorageOpenState<*>, retry: () -> Un
                 }
                 is StorageOpenState.Unavailable -> {
                     Text(state.message)
-                    Button(onClick = retry) { Text("Retry") }
+                    if (state.reason.canRetry) Button(onClick = retry) { Text("Retry") }
                 }
+                StorageOpenState.Locked -> Text("Encrypted storage is locked.")
                 is StorageOpenState.Ready -> Unit
             }
         }

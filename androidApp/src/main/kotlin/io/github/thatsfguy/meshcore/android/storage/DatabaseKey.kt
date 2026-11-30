@@ -3,10 +3,12 @@ package io.github.thatsfguy.meshcore.android.storage
 import android.util.Base64
 import java.io.File
 import java.security.SecureRandom
+import kotlinx.coroutines.CancellationException
 
 /** The SQLCipher key is usable only after its Keystore-wrapped copy is durable. */
 object DatabaseKey {
-    private const val PREF_KEY = "db_passphrase"
+    internal const val PREF_KEY = "db_passphrase_device_v1"
+    internal const val LEGACY_PREF_KEY = "db_passphrase"
     private val key = WrappedDatabaseKey()
 
     /** A successful, actual encrypted open clears this; constructing Room does not. */
@@ -14,16 +16,20 @@ object DatabaseKey {
     var encryptionUnavailableReason: String? = "Encrypted storage has not been opened."
         private set
 
-    // Called only inside MeshCoreDatabase's process-wide initialization lock.
-    internal suspend fun passphrase(
+    internal fun hasWrapper(prefs: Preferences): Boolean =
+        prefs.containsSealed(PREF_KEY) || prefs.containsSealed(LEGACY_PREF_KEY)
+
+    internal suspend fun prepare(
         prefs: Preferences,
-        vault: SecretVault,
         allowCreate: Boolean,
-    ): ByteArray = key.load(
+    ): PreparedDatabaseKey = key.prepare(
         read = { prefs.getSealed(PREF_KEY) },
         persist = { prefs.putSealedDurably(PREF_KEY, it) },
-        vault = vault,
+        vault = KeystoreDatabaseKeyVault(prefs.applicationContext),
         allowCreate = allowCreate,
+        readLegacy = { prefs.getSealed(LEGACY_PREF_KEY) },
+        legacyVault = LegacyDatabaseKeyVault(prefs.applicationContext),
+        promoteLegacy = { prefs.promoteDatabaseKeyDurably(it) },
     )
 
     /** A complete SQLite header, including its terminating NUL, is required. */
@@ -40,6 +46,20 @@ object DatabaseKey {
     internal fun markUnavailable(message: String) { encryptionUnavailableReason = message }
 }
 
+internal class PreparedDatabaseKey(
+    val passphrase: ByteArray,
+    private val commit: () -> Unit = {},
+) {
+    private var committed = false
+
+    /** Called only after the same key has passed a real database open and integrity check. */
+    fun commitVerifiedOpen() {
+        if (committed) return
+        commit()
+        committed = true
+    }
+}
+
 /** Kept separate so key loss, invalid wrappers and failed disk commits can be exercised. */
 internal class WrappedDatabaseKey {
     // A failed SharedPreferences commit may still change its in-memory view. Never
@@ -47,52 +67,117 @@ internal class WrappedDatabaseKey {
     private var persistenceFailed = false
     private var persistenceFailure: Throwable? = null
 
-    suspend fun load(
+    suspend fun prepare(
         read: () -> String?,
         persist: (String) -> Boolean,
         vault: SecretVault,
         allowCreate: Boolean,
-    ): ByteArray {
-        if (persistenceFailed) throw StorageUnavailableException(
-            "The database key could not be saved. Restart the app to retry. Your history is preserved.",
-            persistenceFailure,
-        )
+        readLegacy: () -> String? = { null },
+        legacyVault: SecretVault? = null,
+        promoteLegacy: (String) -> Boolean = { false },
+    ): PreparedDatabaseKey {
+        checkPersistence()
         try {
             val existing = read()
             if (existing != null) {
-                val bytes = vault.unseal(Base64.decode(existing, Base64.NO_WRAP))
-                check(bytes.size == KEY_BYTES) { "Invalid database key length" }
-                return bytes
+                val bytes = unseal(existing, vault)
+                try {
+                    // Never use the weaker record once the strict one exists.
+                    return PreparedDatabaseKey(bytes, if (readLegacy() != null) {
+                        { persistChecked { promoteLegacy(existing) } }
+                    } else { {} })
+                } catch (t: Throwable) {
+                    bytes.fill(0)
+                    throw t
+                }
+            }
+            val legacy = readLegacy()
+            if (legacy != null) {
+                val original = unseal(legacy, legacyVault ?: throw StorageUnavailableException(
+                    StorageFailureReason.DEVICE_LOCK_POLICY_UNAVAILABLE,
+                ))
+                try {
+                    val replacement = sealAndVerify(original, vault)
+                    return PreparedDatabaseKey(original) {
+                        // Do not retire a wrapper until this exact key has verified history.
+                        if (read() != null || readLegacy() != legacy) {
+                            throw StorageUnavailableException(StorageFailureReason.KEY_WRAPPER_DAMAGED)
+                        }
+                        persistChecked { promoteLegacy(replacement) }
+                    }
+                } catch (t: Throwable) {
+                    original.fill(0)
+                    throw t
+                }
             }
             if (!allowCreate) throw StorageUnavailableException(
-                "The key for your saved history is missing. Your history is preserved; restore access to its original key to continue.",
+                StorageFailureReason.KEY_MISSING_OR_INVALIDATED,
             )
 
             val fresh = ByteArray(KEY_BYTES).also { SecureRandom().nextBytes(it) }
             try {
-                val sealed = vault.seal(fresh)
-                check(sealed.isNotEmpty()) { "Empty database key wrapper" }
-                check(vault.unseal(sealed).contentEquals(fresh)) { "Database key did not round-trip" }
-                // Set before committing: even a throwing storage provider can have
-                // changed memory without completing its disk write.
-                persistenceFailed = true
-                check(persist(Base64.encodeToString(sealed, Base64.NO_WRAP))) {
-                    "Database key commit failed"
-                }
-                persistenceFailed = false
-                return fresh
+                val sealed = sealAndVerify(fresh, vault)
+                persistChecked { persist(sealed) }
+                return PreparedDatabaseKey(fresh)
             } catch (t: Throwable) {
-                if (persistenceFailed) persistenceFailure = t
                 fresh.fill(0)
                 throw t
             }
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: StorageUnavailableException) {
             throw t
         } catch (t: Exception) {
-            throw StorageUnavailableException(
-                "Encrypted storage could not unlock or save its key. Unlock your device and retry. Your history is preserved.",
-                t,
-            )
+            val reason = if (t is ClassCastException) StorageFailureReason.KEY_WRAPPER_DAMAGED else classifyKeyFailure(t)
+            throw StorageUnavailableException(reason, t)
+        }
+    }
+
+    private suspend fun unseal(stored: String, vault: SecretVault): ByteArray {
+        val sealed = try {
+            // Android's decoder tolerates whitespace; storage records do not.
+            if (stored.isEmpty() || stored.any { it.isWhitespace() }) throw IllegalArgumentException("Invalid key encoding")
+            Base64.decode(stored, Base64.NO_WRAP).also {
+                if (Base64.encodeToString(it, Base64.NO_WRAP) != stored) throw IllegalArgumentException("Invalid key encoding")
+            }
+        } catch (t: IllegalArgumentException) {
+            throw StorageUnavailableException(StorageFailureReason.KEY_WRAPPER_DAMAGED, t)
+        }
+        val bytes = vault.unseal(sealed)
+        if (bytes.size != KEY_BYTES) {
+            bytes.fill(0)
+            throw StorageUnavailableException(StorageFailureReason.KEY_WRAPPER_DAMAGED)
+        }
+        return bytes
+    }
+
+    private suspend fun sealAndVerify(bytes: ByteArray, vault: SecretVault): String {
+        val sealed = vault.seal(bytes)
+        if (sealed.isEmpty()) throw StorageUnavailableException(StorageFailureReason.KEY_WRAPPER_DAMAGED)
+        val roundtrip = vault.unseal(sealed)
+        try {
+            if (!roundtrip.contentEquals(bytes)) throw StorageUnavailableException(StorageFailureReason.KEY_WRAPPER_DAMAGED)
+        } finally {
+            roundtrip.fill(0)
+        }
+        return Base64.encodeToString(sealed, Base64.NO_WRAP)
+    }
+
+    private fun checkPersistence() {
+        if (persistenceFailed) throw StorageUnavailableException(StorageFailureReason.KEY_PERSISTENCE_FAILED, persistenceFailure)
+    }
+
+    private fun persistChecked(persist: () -> Boolean) {
+        checkPersistence()
+        // commit() can update memory even when disk persistence fails.
+        persistenceFailed = true
+        try {
+            check(persist()) { "Database key commit failed" }
+            persistenceFailed = false
+        } catch (t: Throwable) {
+            persistenceFailure = t
+            if (t is CancellationException) throw t
+            throw StorageUnavailableException(StorageFailureReason.KEY_PERSISTENCE_FAILED, t)
         }
     }
 

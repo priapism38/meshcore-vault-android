@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlin.test.Test
@@ -47,6 +48,33 @@ import kotlin.test.assertTrue
  * hardware.
  */
 class MeshCoreEngineTest {
+
+    @Test
+    fun storageRevocationStopsQueueDrainingAfterASuccessfulActiveControl() = runTest {
+        var active = true
+        val radio = FakeRadio()
+        val standard = standardResponder(radio)
+        radio.responder = { frame ->
+            if ((frame[0].toInt() and 0xFF) == Codes.CMD_GET_AUTO_ADD_CONFIG) {
+                listOf(byteArrayOf(Codes.RESP_CODE_AUTO_ADD_CONFIG.toByte(), 0))
+            } else standard(frame)
+        }
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now }, sessionActive = { active })
+        engine.attach(radio)
+        radio.connect()
+        engine.awaitReady()
+        runCurrent()
+        val before = radio.countOf(Codes.CMD_SYNC_NEXT_MESSAGE)
+        radio.push(byteArrayOf(Codes.PUSH_CODE_MSG_WAITING.toByte()))
+        runCurrent()
+        val afterActive = radio.countOf(Codes.CMD_SYNC_NEXT_MESSAGE)
+        assertTrue(afterActive > before)
+        active = false
+        repeat(3) { radio.push(byteArrayOf(Codes.PUSH_CODE_MSG_WAITING.toByte())) }
+        runCurrent()
+        assertEquals(afterActive, radio.countOf(Codes.CMD_SYNC_NEXT_MESSAGE))
+        engine.detach()
+    }
 
     private val crypto = AndroidCryptoProvider()
 

@@ -21,6 +21,8 @@ import io.github.thatsfguy.meshcore.presentation.Inbox
  */
 class Preferences(context: Context) {
 
+    internal val applicationContext: Context = context.applicationContext
+
     private val prefs: SharedPreferences =
         context.getSharedPreferences("meshcore_prefs", Context.MODE_PRIVATE)
 
@@ -753,9 +755,17 @@ class Preferences(context: Context) {
 
     fun getSealed(key: String): String? = prefs.getString("sealed_$key", null)
 
+    internal fun containsSealed(key: String): Boolean = prefs.contains("sealed_$key")
+
     /** Database creation must not outlive an asynchronous write of its only key. */
     internal fun putSealedDurably(key: String, sealedB64: String): Boolean =
         prefs.edit().putString("sealed_$key", sealedB64).commit()
+
+    /** Publish the verified strict wrapper and retire its legacy copy in one disk commit. */
+    internal fun promoteDatabaseKeyDurably(sealedB64: String): Boolean = prefs.edit()
+        .putString("sealed_${DatabaseKey.PREF_KEY}", sealedB64)
+        .remove("sealed_${DatabaseKey.LEGACY_PREF_KEY}")
+        .commit()
 
     fun sealedKeys(prefix: String): List<String> =
         prefs.all.keys.filter { it.startsWith("sealed_$prefix") }
@@ -768,7 +778,8 @@ class Preferences(context: Context) {
      */
     fun clearAllSealed() {
         val editor = prefs.edit()
-        for (key in prefs.all.keys.filter { it.startsWith("sealed_") && it != "sealed_db_passphrase" }) {
+        val databaseKeys = setOf("sealed_${DatabaseKey.PREF_KEY}", "sealed_${DatabaseKey.LEGACY_PREF_KEY}")
+        for (key in prefs.all.keys.filter { it.startsWith("sealed_") && it !in databaseKeys }) {
             editor.remove(key)
         }
         editor.apply()

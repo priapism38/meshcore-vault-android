@@ -10,9 +10,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -25,6 +22,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EncryptedDatabaseTest {
     private lateinit var context: IsolatedContext
+    private var opened: MeshCoreDatabase? = null
 
     @Before fun setUp() {
         closePublishedDatabase()
@@ -38,57 +36,45 @@ class EncryptedDatabaseTest {
         closePublishedDatabase()
         context.getSharedPreferences("meshcore_prefs", Context.MODE_PRIVATE).edit().clear().commit()
         // Only a newly generated test-owned directory is ever removed.
-        check(context.root.parentFile == context.cacheDir)
+        check(context.root.parentFile == context.baseContext.cacheDir)
         context.root.deleteRecursively()
     }
 
-    @Test fun freshEncryptedOpenPersistsRowsAndPublishesOneVerifiedInstance() {
-        val pool = Executors.newFixedThreadPool(2)
-        try {
-            val start = CountDownLatch(1)
-            val opens = (1..2).map { pool.submit<MeshCoreDatabase> {
-                start.await()
-                MeshCoreDatabase.openEncrypted(context)
-            } }
-            start.countDown()
-            val first = opens[0].get(30, TimeUnit.SECONDS)
-            assertSame(first, opens[1].get(30, TimeUnit.SECONDS))
-            runBlocking { first.messages().insert(message("new encrypted history", 1)) }
-            assertNotNull(Preferences(context).getSealed("db_passphrase"))
-            assertNull(DatabaseKey.encryptionUnavailableReason)
-            closePublishedDatabase()
-            assertFalse(DatabaseKey.isPlaintextDatabase(context.getDatabasePath("meshcore.db")))
-            val reopened = MeshCoreDatabase.openEncrypted(context)
-            assertEquals(listOf("new encrypted history"), texts(reopened))
-        } finally {
-            pool.shutdownNow()
-        }
+    @Test fun freshEncryptedOpenPersistsRowsAcrossClose() {
+        val first = openDatabase()
+        runBlocking { first.messages().insert(message("new encrypted history", 1)) }
+        assertTrue(DatabaseKey.hasWrapper(Preferences(context)))
+        closePublishedDatabase()
+        assertFalse(DatabaseKey.isPlaintextDatabase(context.getDatabasePath("meshcore.db")))
+        assertEquals(listOf("new encrypted history"), texts(openDatabase()))
     }
 
     @Test fun wrongValidKeyAndMissingWrapperPreserveHistoryAndDoNotPublishFailedOpen() = runBlocking {
-        val database = MeshCoreDatabase.openEncrypted(context)
-        database.messages().insert(message("history survives key failures", 1))
-        closePublishedDatabase()
+        copyUncheckpointedHistory()
         val before = databaseFiles()
+        assertTrue(before.getValue("meshcore.db-wal").isNotEmpty())
         val preferences = Preferences(context)
-        val original = checkNotNull(preferences.getSealed("db_passphrase"))
-        val wrong = Base64.encodeToString(KeystoreSecretVault().seal(ByteArray(32) { 42 }), Base64.NO_WRAP)
-        check(preferences.putSealedDurably("db_passphrase", wrong))
-        expectUnavailable { MeshCoreDatabase.openEncrypted(context) }
-        assertNull(publishedDatabase())
-        assertEquals(wrong, preferences.getSealed("db_passphrase"))
+        val original = checkNotNull(preferences.getSealed(STRICT_SLOT))
+        val wrong = Base64.encodeToString(KeystoreDatabaseKeyVault(context).seal(ByteArray(32)), Base64.NO_WRAP)
+        check(preferences.putSealedDurably(STRICT_SLOT, wrong))
+        expectUnavailable(StorageFailureReason.DATABASE_REJECTED) { openDatabase() }
+        assertEquals(wrong, preferences.getSealed(STRICT_SLOT))
         assertFilesEqual(before)
         assertFalse(context.getDatabasePath("meshcore-nokey.db").exists())
 
-        check(context.getSharedPreferences("meshcore_prefs", Context.MODE_PRIVATE)
-            .edit().remove("sealed_db_passphrase").commit())
-        expectUnavailable { MeshCoreDatabase.openEncrypted(context) }
-        assertNull(preferences.getSealed("db_passphrase"))
-        assertNull(publishedDatabase())
+        check(preferences.putSealedDurably(STRICT_SLOT, "malformed!"))
+        expectUnavailable(StorageFailureReason.KEY_WRAPPER_DAMAGED) { openDatabase() }
+        assertEquals("malformed!", preferences.getSealed(STRICT_SLOT))
         assertFilesEqual(before)
 
-        check(preferences.putSealedDurably("db_passphrase", original))
-        assertEquals(listOf("history survives key failures"), texts(MeshCoreDatabase.openEncrypted(context)))
+        check(context.getSharedPreferences("meshcore_prefs", Context.MODE_PRIVATE)
+            .edit().remove("sealed_" + STRICT_SLOT).commit())
+        expectUnavailable(StorageFailureReason.KEY_MISSING_OR_INVALIDATED) { openDatabase() }
+        assertNull(preferences.getSealed(STRICT_SLOT))
+        assertFilesEqual(before)
+
+        check(preferences.putSealedDurably(STRICT_SLOT, original))
+        assertEquals(listOf("history survives key failures"), texts(openDatabase()))
     }
 
     @Test fun legacyRoomDatabaseIncludingWalOnlyRowsConvertsAndReopensEncrypted() = runBlocking {
@@ -110,6 +96,15 @@ class EncryptedDatabaseTest {
                     "VALUES ('self','dm','peer','WAL-only history',2,2,0,2,0,0,1)",
             )
             assertTrue(File(template.path + "-wal").length() > 0)
+            val control = template.copyTo(File(context.root, "main-only.db"))
+            android.database.sqlite.SQLiteDatabase.openDatabase(control.path, null,
+                android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { isolated ->
+                isolated.rawQuery("SELECT text FROM messages ORDER BY receivedAt", null).use { rows ->
+                    assertTrue(rows.moveToFirst())
+                    assertEquals("main-file history", rows.getString(0))
+                    assertFalse("Second row must depend on the WAL", rows.moveToNext())
+                }
+            }
             listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
                 val from = File(template.path + suffix)
                 if (from.exists()) from.copyTo(File(context.getDatabasePath("meshcore.db").path + suffix))
@@ -118,7 +113,7 @@ class EncryptedDatabaseTest {
         val target = context.getDatabasePath("meshcore.db")
         assertTrue(DatabaseKey.isPlaintextDatabase(target))
         assertTrue(File(target.path + "-wal").length() > 0)
-        val encrypted = MeshCoreDatabase.openEncrypted(context)
+        val encrypted = openDatabase()
         assertEquals(listOf("main-file history", "WAL-only history"), texts(encrypted))
         assertCompatibleIdentity(encrypted)
         closePublishedDatabase()
@@ -126,9 +121,73 @@ class EncryptedDatabaseTest {
         val transaction = File(target.parentFile, target.name + ".encryption-migration")
         assertTrue(File(transaction, "complete").exists())
         assertTrue(transaction.listFiles()!!.none { it.name.startsWith("original") || it.name.startsWith("snapshot") })
-        val reopened = MeshCoreDatabase.openEncrypted(context)
+        val reopened = openDatabase()
         assertEquals(listOf("main-file history", "WAL-only history"), texts(reopened))
         assertCompatibleIdentity(reopened)
+    }
+
+    @Test fun hotRollbackJournalRecoversCommittedHistoryBeforeExport() {
+        val template = createBaselineV20Database()
+        val target = context.getDatabasePath("meshcore.db")
+        android.database.sqlite.SQLiteDatabase.openDatabase(template.path, null,
+            android.database.sqlite.SQLiteDatabase.OPEN_READWRITE).use { live ->
+            live.disableWriteAheadLogging()
+            live.rawQuery("PRAGMA journal_mode=DELETE", null).use {
+                assertTrue(it.moveToFirst())
+                assertEquals("delete", it.getString(0))
+            }
+            live.execSQL("PRAGMA synchronous=FULL")
+            live.execSQL("PRAGMA cache_size=8")
+            live.beginTransaction()
+            try {
+                live.execSQL("UPDATE messages SET text='uncommitted'")
+                live.execSQL("CREATE TABLE spill (payload BLOB)")
+                repeat(80) { live.execSQL("INSERT INTO spill VALUES(randomblob(32768))") }
+                val journal = File(template.path + "-journal")
+                val magic = journal.inputStream().use { java.io.DataInputStream(it).readLong() }
+                assertEquals("SQLite hot journal header", 0xd9d505f920a163d7uL.toLong(), magic)
+                template.copyTo(target)
+                journal.copyTo(File(target.path + "-journal"))
+            } finally {
+                live.endTransaction()
+            }
+        }
+        assertEquals(listOf("main-file history"), texts(openDatabase()))
+        closePublishedDatabase()
+        assertFalse(DatabaseKey.isPlaintextDatabase(target))
+        assertEquals(listOf("main-file history"), texts(openDatabase()))
+    }
+
+    @Test fun stagedLegacyKeyIsRewrappedOnlyAfterOpeningItsHistory() = runBlocking {
+        val template = createBaselineV20Database()
+        val target = context.getDatabasePath("meshcore.db")
+        val key = ByteArray(32) { (it + 1).toByte() }
+        val textKey = key.joinToString("") { "%02x".format(it) }
+        System.loadLibrary("sqlcipher")
+        net.zetetic.database.sqlcipher.SQLiteDatabase.openDatabase(template.path, byteArrayOf(), null,
+            net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READWRITE or
+                net.zetetic.database.sqlcipher.SQLiteDatabase.CREATE_IF_NECESSARY, preserveDatabaseOnCorruption, null).use { db ->
+            db.execSQL("ATTACH DATABASE ? AS encrypted KEY ?", arrayOf(target.path, textKey))
+            db.rawQuery("SELECT sqlcipher_export('encrypted')", null).use { check(it.moveToFirst()) }
+            db.execSQL("PRAGMA encrypted.user_version=20")
+            db.execSQL("DETACH DATABASE encrypted")
+        }
+        val prefs = Preferences(context)
+        val vault = KeystoreSecretVault()
+        val wrong = Base64.encodeToString(vault.seal(ByteArray(32)), Base64.NO_WRAP)
+        check(prefs.putSealedDurably("db_passphrase", wrong))
+        val original = databaseFiles()
+        expectUnavailable(StorageFailureReason.DATABASE_REJECTED) { openDatabase() }
+        assertNull(prefs.getSealed(STRICT_SLOT))
+        assertEquals(wrong, prefs.getSealed("db_passphrase"))
+        assertFilesEqual(original)
+        val legacy = Base64.encodeToString(vault.seal(key), Base64.NO_WRAP)
+        check(prefs.putSealedDurably("db_passphrase", legacy))
+        assertEquals(listOf("main-file history"), texts(openDatabase()))
+        assertNotNull(prefs.getSealed(STRICT_SLOT))
+        assertNull(prefs.getSealed("db_passphrase"))
+        closePublishedDatabase()
+        assertEquals(listOf("main-file history"), texts(openDatabase()))
     }
 
     private fun createBaselineV20Database(): File {
@@ -187,14 +246,42 @@ class EncryptedDatabaseTest {
         }
 
     @Test fun corruptEncryptedFileIsPreservedByCipherCorruptionHandler() {
-        MeshCoreDatabase.openEncrypted(context)
-        closePublishedDatabase()
+        runBlocking { copyUncheckpointedHistory() }
         val path = context.getDatabasePath("meshcore.db")
         path.writeBytes(ByteArray(4096) { 7 })
         val before = databaseFiles()
-        expectUnavailable { MeshCoreDatabase.openEncrypted(context) }
-        assertNull(publishedDatabase())
+        expectUnavailable(StorageFailureReason.DATABASE_REJECTED) { openDatabase() }
         assertFilesEqual(before)
+    }
+
+    @Test fun roomSchemaRejectionPreservesMainAndLiveWal() = runBlocking {
+        copyUncheckpointedHistory(incompatibleSchema = true)
+        val before = databaseFiles()
+        assertTrue(before.getValue("meshcore.db-wal").isNotEmpty())
+        expectUnavailable(StorageFailureReason.DATABASE_REJECTED) { openDatabase() }
+        assertFilesEqual(before)
+    }
+
+    private suspend fun copyUncheckpointedHistory(incompatibleSchema: Boolean = false) {
+        val source = IsolatedContext(context.baseContext, File(context.root, "template-" + UUID.randomUUID()).apply { check(mkdir()) })
+        val db = MeshCoreDatabase.openEncrypted(source)
+        try {
+            db.openHelper.writableDatabase.query("PRAGMA wal_autocheckpoint=0").use { check(it.moveToFirst()) }
+            db.messages().insert(message("history survives key failures", 1))
+            if (incompatibleSchema) db.openHelper.writableDatabase.execSQL(
+                "UPDATE room_master_table SET identity_hash='unsupported' WHERE id=42",
+            )
+            val main = source.getDatabasePath("meshcore.db")
+            check(File(main.path + "-wal").length() > 0)
+            source.root.listFiles()!!.filter { it.name.startsWith("meshcore.db") }.forEach { file ->
+                check(file.copyRecursively(File(context.root, file.name)))
+            }
+            val wrapper = checkNotNull(Preferences(source).getSealed(STRICT_SLOT))
+            check(Preferences(context).putSealedDurably(STRICT_SLOT, wrapper))
+        } finally {
+            db.close()
+            source.getSharedPreferences("meshcore_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        }
     }
 
     private fun message(text: String, at: Long) = MessageEntity(
@@ -208,9 +295,9 @@ class EncryptedDatabaseTest {
             buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
 
-    private fun databaseFiles(): Map<String, ByteArray> = context.root.listFiles()!!.filter {
-        it.isFile && it.name.startsWith("meshcore.db")
-    }.associate { it.name to it.readBytes() }
+    private fun databaseFiles(): Map<String, ByteArray> = context.root.walkTopDown().filter {
+        it.isFile && it.relativeTo(context.root).path.startsWith("meshcore")
+    }.associate { it.relativeTo(context.root).path to it.readBytes() }
 
     private fun assertFilesEqual(before: Map<String, ByteArray>) {
         val after = databaseFiles()
@@ -218,28 +305,30 @@ class EncryptedDatabaseTest {
         before.forEach { (name, bytes) -> assertArrayEquals(name, bytes, after[name]) }
     }
 
-    private fun expectUnavailable(block: () -> Unit) {
+    private fun expectUnavailable(reason: StorageFailureReason, block: () -> Unit) {
         try { block(); fail("storage should be unavailable") } catch (expected: StorageUnavailableException) {
-            assertNotNull(expected.message)
+            assertEquals(reason, expected.reason)
+            assertNull(opened)
         }
     }
 
-    private fun publishedDatabase(): MeshCoreDatabase? = instanceField.get(null) as MeshCoreDatabase?
+    private fun openDatabase() = MeshCoreDatabase.openEncrypted(context).also { opened = it }
     private fun closePublishedDatabase() {
-        publishedDatabase()?.close()
-        instanceField.set(null, null)
+        opened?.close()
+        opened = null
     }
-
-    private val instanceField = MeshCoreDatabase::class.java.getDeclaredField("instance").apply { isAccessible = true }
 
     private class IsolatedContext(base: Context, val root: File) : ContextWrapper(base) {
         override fun getApplicationContext(): Context = this
-        override fun getDatabasePath(name: String): File = File(root, name)
+        override fun getCacheDir(): File = root
+        override fun getDatabasePath(name: String): File =
+            if (File(name).isAbsolute) File(name).also { check(it.toPath().startsWith(root.toPath())) } else File(root, name)
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
             super.getSharedPreferences(root.name + "-" + name, mode)
     }
 
     private companion object {
+        const val STRICT_SLOT = DatabaseKey.PREF_KEY
         const val BASELINE_V20_IDENTITY_HASH = "f28417d4807147de131a206e6c4dfea1"
     }
 }

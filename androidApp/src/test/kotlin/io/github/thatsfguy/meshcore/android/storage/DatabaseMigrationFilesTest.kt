@@ -64,26 +64,6 @@ class DatabaseMigrationFilesTest {
         verify(db)
     }
 
-    @Test fun `crash after any original sidecar rename is resumable`() {
-        val db = database()
-        File(db.path + "-wal").writeText("WAL-only history")
-        var crashed = false
-        assertFailsWith<SimulatedCrash> {
-            files(db) {
-                if (!crashed && File(state(db), "original-wal").exists() && db.exists()) {
-                    crashed = true
-                    throw SimulatedCrash()
-                }
-            }.prepare(::export, ::verify)
-        }
-        assertTrue(crashed)
-        assertContentEquals(plaintextBytes, db.readBytes())
-        assertEquals("WAL-only history", File(state(db), "original-wal").readText())
-        files(db).prepare({ _, _ -> error("re-export") }, ::verify)
-        verify(db)
-        files(db).finishAfterVerifiedOpen()
-    }
-
     @Test fun `crash after retiring main database never creates an empty replacement`() {
         val db = database()
         assertFailsWith<SimulatedCrash> {

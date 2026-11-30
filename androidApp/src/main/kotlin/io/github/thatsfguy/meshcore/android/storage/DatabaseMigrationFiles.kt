@@ -26,8 +26,10 @@ internal class DatabaseMigrationFiles(
     private val complete = File(directory, "complete")
     private val snapshot = File(directory, "snapshot")
     private val encrypted = File(directory, "encrypted")
+    private val initialCreation = DatabaseCreationFiles(database, syncDirectory)
 
     fun checkForHistoricalFiles() {
+        initialCreation.checkForHistoricalFiles()
         val historical = listOf(database.name + ".encrypting", database.name + ".plaintext-backup", "meshcore-nokey.db")
         check(historical.none { name -> SUFFIXES.any { File(parent, name + it).exists() } }) {
             "Unrecorded historical database files require recovery"
@@ -51,8 +53,19 @@ internal class DatabaseMigrationFiles(
     }
 
     /** Missing wrappers may be created only for a new or unambiguously plaintext store. */
-    fun mayCreateKey(): Boolean = !manifest.exists() &&
+    fun mayCreateKey(): Boolean = !manifest.exists() && initialCreation.mayCreateKey() &&
         (!database.exists() || DatabaseKey.isPlaintextDatabase(database))
+
+    /** Publish freshness before committing the first key, so a lost old store is never guessed fresh. */
+    fun prepareInitialCreationIntent(hasExistingWrapper: Boolean) {
+        checkForHistoricalFiles()
+        if (!directory.exists()) initialCreation.prepareIntent(hasExistingWrapper)
+    }
+
+    fun prepareInitialCreation(createAndVerify: (File) -> Unit, verifyEncrypted: (File) -> Unit) {
+        checkForHistoricalFiles()
+        if (!directory.exists()) initialCreation.prepare(createAndVerify, verifyEncrypted)
+    }
 
     fun prepare(exportAndVerify: (File, File) -> Unit, verifyEncrypted: (File) -> Unit) {
         checkForHistoricalFiles()
@@ -102,6 +115,10 @@ internal class DatabaseMigrationFiles(
         }
         checkKnownFiles()
         val record = readRecord(manifest, prepared = true)
+        // A prior rename may have succeeded before its directory sync failed.
+        // Reestablish both directory barriers before advancing the transaction.
+        syncDirectory(directory)
+        syncDirectory(parent)
         if (committed.exists()) {
             check(database.isFile && !DatabaseKey.isPlaintextDatabase(database)) { "Committed database is missing" }
             checkRetiredFiles(record, allowRemoved = true)
@@ -148,6 +165,7 @@ internal class DatabaseMigrationFiles(
         check(promoted.isFile) { "Migration was not promoted" }
         checkRetiredFiles(record, allowRemoved = committed.exists())
         if (!committed.exists()) writeRecord(committed, "meshcore-encryption-v1")
+        syncDirectory(directory)
         // Only these transaction-owned redundant copies are removable. Keep the
         // non-secret records to distinguish a completed migration from lost history.
         dataFiles().forEach { file ->
@@ -270,7 +288,7 @@ internal class DatabaseMigrationFiles(
     private companion object { val SUFFIXES = listOf("", "-wal", "-shm", "-journal") }
 }
 
-private fun syncDatabaseDirectory(directory: File) {
+internal fun syncDatabaseDirectory(directory: File) {
     check(directory.isDirectory) { "Database directory is missing" }
     val descriptor = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
     try { Os.fsync(descriptor) } finally { Os.close(descriptor) }
