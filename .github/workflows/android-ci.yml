@@ -77,10 +77,12 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -avd vault -port 5554 -memory 6144 -no-window -no-audio -no-snapshot -no-boot-anim -gpu software > "$RUNNER_TEMP/vault-emulator.log" 2>&1 &
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
           timeout 5m adb wait-for-device
-          timeout 8m bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 3; done'
+          set -x
+          timeout 8m bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 && "$(adb shell cmd user is-user-unlocked 0 | tr -d "\r")" == true ]]; do sleep 3; done'
+          adb shell am wait-for-broadcast-idle
           test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
           adb shell input keyevent KEYCODE_WAKEUP
-          adb shell wm dismiss-keyguard
+          timeout 60s bash -c 'until adb shell wm dismiss-keyguard; do sleep 2; done'
           adb shell locksettings set-pin 246810
           adb shell svc power stayon true
           package=io.github.thatsfguy.meshcore.android
