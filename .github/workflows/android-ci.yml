@@ -56,6 +56,8 @@ jobs:
           image='system-images;android-37.1;google_apis_playstore_ps16k;x86_64'
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           "$tools/sdkmanager" 'emulator' 'platform-tools' "$image"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb version
           "$tools/avdmanager" create avd --name vault --package "$image" <<< no
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -avd vault -port 5554 -no-window -no-audio -no-snapshot -no-boot-anim -gpu software > "$RUNNER_TEMP/vault-emulator.log" 2>&1 &
