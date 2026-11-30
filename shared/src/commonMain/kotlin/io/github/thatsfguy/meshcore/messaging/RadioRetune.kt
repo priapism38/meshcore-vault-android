@@ -3,6 +3,7 @@ package io.github.thatsfguy.meshcore.messaging
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.protocol.RadioPresets
 import io.github.thatsfguy.meshcore.protocol.ShareUri
+import kotlinx.coroutines.CancellationException
 
 /**
  * Retuning the connected radio from a regional preset or a scanned
@@ -72,7 +73,13 @@ class RadioRetune(private val radio: Radio) {
     }
 
     private suspend fun step(write: suspend () -> Boolean): Boolean =
-        runCatching { write() }.getOrDefault(false)
+        try {
+            write()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        }
 
     companion object {
         fun over(engine: MeshCoreEngine): RadioRetune = RadioRetune(object : Radio {

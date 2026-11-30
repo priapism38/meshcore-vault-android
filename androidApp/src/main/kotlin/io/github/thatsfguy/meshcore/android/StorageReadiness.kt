@@ -1,6 +1,7 @@
 package io.github.thatsfguy.meshcore.android
 
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelStore
@@ -9,6 +10,8 @@ import androidx.lifecycle.viewModelScope
 import io.github.thatsfguy.meshcore.android.storage.MeshCoreDatabase
 import io.github.thatsfguy.meshcore.android.storage.StorageFailureReason
 import io.github.thatsfguy.meshcore.android.storage.StorageUnavailableException
+import io.github.thatsfguy.meshcore.android.service.MESSAGE_NOTIFICATION_CHANNEL
+import io.github.thatsfguy.meshcore.android.service.clearMessageNotifications
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +48,7 @@ internal class StorageReadiness<T : Any>(
     private val close: (T) -> Unit = {},
     private val authorization: StorageAuthorization = StorageAuthorization.Memory(),
     private val lifecycleDispatcher: CoroutineDispatcher? = null,
+    private val onDenied: () -> Unit = {},
 ) {
     private val monitor = Any()
     private val transitions = Mutex()
@@ -73,6 +77,7 @@ internal class StorageReadiness<T : Any>(
                         generation++
                         opening?.cancel()
                         mutableState.value = StorageOpenState.Unavailable(StorageFailureReason.UNKNOWN)
+                        notifyDenied()
                     }
                 }
             }
@@ -117,6 +122,7 @@ internal class StorageReadiness<T : Any>(
                         if (requestedGeneration == generation) {
                             revoked = true
                             mutableState.value = StorageOpenState.Locked
+                            notifyDenied()
                         }
                     }
                 } catch (failure: Exception) {
@@ -125,6 +131,7 @@ internal class StorageReadiness<T : Any>(
                             mutableState.value = StorageOpenState.Unavailable(
                                 (failure as? StorageUnavailableException)?.reason ?: StorageFailureReason.UNKNOWN,
                             )
+                            notifyDenied()
                         }
                     }
                 } finally {
@@ -187,6 +194,13 @@ internal class StorageReadiness<T : Any>(
         mutableState.value = StorageOpenState.Locked
         pendingRevocations.toList().forEach { it.revoke() }
         pendingRevocations.clear()
+        notifyDenied()
+    }
+
+    private fun notifyDenied() {
+        // Notification/binder failures must never interrupt revocation,
+        // durable denial, or closing the encrypted database.
+        runCatching { onDenied() }
     }
 
     private fun enqueueControl(
@@ -223,12 +237,17 @@ internal object AndroidStorage {
 
     fun get(context: Context): StorageReadiness<MeshCoreDatabase> = instance ?: synchronized(this) {
         instance ?: context.applicationContext.let { app ->
+            val notifications = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // Covers Activity-only cold starts too: OS previews outlive
+            // the process and storage authorization has not been checked.
+            notifications.clearMessageNotifications(MESSAGE_NOTIFICATION_CHANNEL)
             StorageReadiness(
                 CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
                 { MeshCoreDatabase.openEncrypted(app) },
                 close = MeshCoreDatabase::closeEncrypted,
                 authorization = FileStorageAuthorization(app.noBackupFilesDir),
                 lifecycleDispatcher = Dispatchers.Main.immediate,
+                onDenied = { notifications.clearMessageNotifications(MESSAGE_NOTIFICATION_CHANNEL) },
             ).also { instance = it }
         }
     }

@@ -25,12 +25,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.async
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -48,6 +53,249 @@ import kotlin.test.assertTrue
  * hardware.
  */
 class MeshCoreEngineTest {
+
+    @Test
+    fun staleProgressAndFinallyCallbacksCannotOverwriteTheNextRadiosSamePeerProgress() = runTest {
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(FakeRadio())
+        val first = engine.radioOperationContext()
+        val peer = "same-peer"
+        val progress = MutableStateFlow<Map<String, String>>(emptyMap())
+        engine.whileCurrentRadio(first) { progress.value = mapOf(peer to "A in flight") }
+        assertEquals("A in flight", progress.value[peer])
+
+        engine.attach(FakeRadio())
+        val next = engine.radioOperationContext()
+        engine.whileCurrentRadio(next) { progress.value = emptyMap() }
+        assertTrue(progress.value.isEmpty(), "an attachment change clears old progress")
+        engine.whileCurrentRadio(next) { progress.value = mapOf(peer to "B in flight") }
+
+        // Cancellation cleanup can run after B has already published for the same peer.
+        engine.whileCurrentRadio(first) { progress.value = progress.value - peer }
+        engine.whileCurrentRadio(first) { progress.value = mapOf(peer to "late A progress") }
+        assertEquals("B in flight", progress.value[peer])
+        engine.whileCurrentRadio(next) { progress.value = progress.value - peer }
+        assertTrue(progress.value.isEmpty(), "the current request still clears on completion")
+    }
+
+    @Test
+    fun queuedCommandsAndBackgroundReadsCannotMoveToTheNextRadio() = runTest {
+        val first = FakeRadio()
+        first.responder = standardResponder(first)
+        val engine = readyEngine(first)
+        runCurrent()
+        advanceTimeBy(6_001)
+        runCurrent()
+        val standard = standardResponder(first)
+        first.responder = { frame ->
+            if ((frame[0].toInt() and 0xFF) == Codes.CMD_GET_BATT_AND_STORAGE) emptyList()
+            else standard(frame)
+        }
+        val inFlight = async { runCatching { engine.refreshBattery() } }
+        runCurrent()
+        val queuedPin = async { runCatching { engine.setDevicePin(123456) } }
+        val queuedReboot = async { runCatching { engine.reboot() } }
+        first.push(newAdvertPush(strangerKey, "queued refresh"))
+        first.push(byteArrayOf(Codes.PUSH_CODE_MSG_WAITING.toByte()))
+        runCurrent()
+
+        val next = FakeRadio()
+        next.responder = standardResponder(next)
+        engine.attach(next)
+        runCurrent()
+        assertIs<CancellationException>(inFlight.await().exceptionOrNull())
+        assertIs<CancellationException>(queuedPin.await().exceptionOrNull())
+        assertIs<CancellationException>(queuedReboot.await().exceptionOrNull())
+        assertTrue(next.sentFrames.isEmpty(), "old queued work sent to the unconnected replacement")
+
+        next.connect()
+        engine.awaitReady()
+        advanceTimeBy(6_001)
+        runCurrent()
+        assertEquals(0, next.countOf(Codes.CMD_SET_DEVICE_PIN))
+        assertEquals(0, next.countOf(Codes.CMD_REBOOT))
+        assertEquals(0, next.countOf(Codes.CMD_GET_CONTACT_BY_KEY))
+        assertEquals(1, next.countOf(Codes.CMD_SYNC_NEXT_MESSAGE), "only the new handshake drains")
+        assertTrue(engine.setDevicePin(654321), "fresh commands still work")
+    }
+
+    @Test
+    fun aPinCapturedBeforeDispatchNeverSelectsTheReplacement() = runTest {
+        val first = FakeRadio()
+        first.responder = standardResponder(first)
+        val engine = readyEngine(first)
+        runCurrent()
+        val intended = engine.radioOperationContext()
+        val queued = async(intended) { runCatching { engine.setDevicePin(123456) } }
+        val next = FakeRadio()
+        next.responder = standardResponder(next)
+        engine.attach(next)
+        next.connect()
+        engine.awaitReady()
+        runCurrent()
+        assertIs<CancellationException>(queued.await().exceptionOrNull())
+        assertEquals(0, first.countOf(Codes.CMD_SET_DEVICE_PIN))
+        assertEquals(0, next.countOf(Codes.CMD_SET_DEVICE_PIN))
+        assertTrue(engine.setDevicePin(654321))
+    }
+
+    @Test
+    fun aCapturedContextCannotSelectAnotherEngineOrAnAttachmentAfterDetach() = runTest {
+        val first = FakeRadio()
+        first.responder = standardResponder(first)
+        val engine = readyEngine(first)
+        runCurrent()
+        val intended = engine.radioOperationContext()
+        val other = MeshCoreEngine(backgroundScope, crypto, { now })
+        val next = FakeRadio()
+        next.responder = standardResponder(next)
+        other.attach(next)
+        next.connect()
+        other.awaitReady()
+        val crossEngine = withContext(intended) { runCatching { other.setDevicePin(123456) } }
+        assertIs<CancellationException>(crossEngine.exceptionOrNull())
+        assertEquals(0, next.countOf(Codes.CMD_SET_DEVICE_PIN))
+
+        engine.detach()
+        val late = withContext(intended) { runCatching { engine.reboot() } }
+        assertIs<CancellationException>(late.exceptionOrNull())
+        assertEquals(EngineState.Detached, engine.state.value)
+    }
+
+    @Test
+    fun detachedQueriesKeepTheirNoRadioResultsButCannotSelectALaterAttachment() = runTest {
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        assertFalse(engine.setDevicePin(123456))
+        assertNull(engine.deviceTime())
+        engine.reboot()
+        val detached = engine.radioOperationContext()
+        val next = FakeRadio()
+        next.responder = standardResponder(next)
+        engine.attach(next)
+        next.connect()
+        engine.awaitReady()
+        val late = withContext(detached) { runCatching { engine.setDevicePin(123456) } }
+        assertIs<CancellationException>(late.exceptionOrNull())
+        assertEquals(0, next.countOf(Codes.CMD_SET_DEVICE_PIN))
+    }
+
+    @Test
+    fun reattachingTheSameTransportStillInvalidatesItsOldOperationContext() = runTest {
+        val radio = FakeRadio()
+        radio.responder = standardResponder(radio)
+        val engine = readyEngine(radio)
+        runCurrent()
+        val old = engine.radioOperationContext()
+        engine.attach(radio)
+        runCurrent()
+        val late = withContext(old) { runCatching { engine.setDevicePin(123456) } }
+        assertIs<CancellationException>(late.exceptionOrNull())
+        assertFalse(engine.isCurrentRadio(old))
+        assertEquals(0, radio.countOf(Codes.CMD_SET_DEVICE_PIN))
+        assertTrue(engine.setDevicePin(654321))
+    }
+
+    @Test
+    fun anAbandonedHandshakeCannotRetryOrPublishIntoTheReplacement() = runTest {
+        val first = FakeRadio()
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(first)
+        first.connect()
+        runCurrent()
+        assertEquals(1, first.countOf(Codes.CMD_APP_START))
+        val next = FakeRadio()
+        engine.attach(next)
+        runCurrent()
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertTrue(next.sentFrames.isEmpty())
+        assertEquals(EngineState.Connecting, engine.state.value)
+        engine.detach()
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertEquals(EngineState.Detached, engine.state.value)
+    }
+
+    @Test
+    fun aChannelSweepCannotFinishOnTheReplacementRadio() = runTest {
+        val first = FakeRadio()
+        first.responder = standardResponder(first)
+        val engine = readyEngine(first)
+        runCurrent()
+        val standard = standardResponder(first)
+        first.responder = { frame ->
+            if ((frame[0].toInt() and 0xFF) == Codes.CMD_GET_CHANNEL && frame[1].toInt() == 1) emptyList()
+            else standard(frame)
+        }
+        val sweep = async { runCatching { engine.syncChannels() } }
+        runCurrent()
+        val next = FakeRadio()
+        engine.attach(next)
+        runCurrent()
+        assertIs<CancellationException>(sweep.await().exceptionOrNull())
+        assertFalse(engine.channelsKnown)
+        assertNull(engine.nextFreeChannelIndex())
+        assertTrue(engine.channels.value.isEmpty())
+        assertTrue(next.sentFrames.isEmpty())
+    }
+
+    @Test
+    fun aMultiStepWriteCannotRefreshOrRestoreAgainstTheReplacement() = runTest {
+        val first = FakeRadio()
+        first.responder = standardResponder(first)
+        val engine = readyEngine(first)
+        runCurrent()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        first.beforeSend = { frame ->
+            if ((frame[0].toInt() and 0xFF) == Codes.CMD_SET_ADVERT_NAME) {
+                entered.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+            }
+        }
+        val rename = async { runCatching { engine.setAdvertName("first radio") } }
+        entered.await()
+        val next = FakeRadio()
+        engine.attach(next)
+        release.complete(Unit)
+        runCurrent()
+        assertIs<CancellationException>(rename.await().exceptionOrNull())
+        assertTrue(next.sentFrames.isEmpty(), "the old write's SELF_INFO refresh crossed attachments")
+        assertNull(engine.selfInfo.value)
+    }
+
+    @Test
+    fun bufferedDomainEventsRetainTheirRadioIdentityAndChannelSnapshot() = runTest {
+        val first = FakeRadio()
+        first.responder = standardResponder(first)
+        val engine = readyEngine(first)
+        runCurrent()
+        val seen = ArrayList<RadioMeshEvent>()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.radioMeshEvents.collect { sourced ->
+                if (seen.isEmpty()) { entered.complete(Unit); release.await() }
+                seen += sourced
+            }
+        }
+        first.push(byteArrayOf(Codes.PUSH_CODE_MSG_WAITING.toByte()))
+        engine.syncChannels()
+        entered.await()
+        val origin = engine.radioOperationContext()
+        val next = FakeRadio()
+        engine.attach(next)
+        runCurrent()
+        release.complete(Unit)
+        runCurrent()
+        val synced = seen.first { it.event is MeshEvent.ChannelsSynced }
+        assertEquals(selfKey.toHex(), synced.radio.selfInfo?.publicKeyHex)
+        assertEquals("Public", synced.radio.channels.single().name)
+        assertTrue(synced.radio.channelsKnown)
+        assertFalse(engine.isCurrentRadio(origin))
+        assertFalse(engine.isCurrentRadio(synced.radio.context))
+        assertTrue(engine.channels.value.isEmpty())
+    }
 
     @Test
     fun storageRevocationStopsQueueDrainingAfterASuccessfulActiveControl() = runTest {
@@ -85,12 +333,14 @@ class MeshCoreEngineTest {
 
         val sentFrames = ArrayList<ByteArray>()
         var responder: (ByteArray) -> List<ByteArray> = { emptyList() }
+        var beforeSend: suspend (ByteArray) -> Unit = {}
 
         override suspend fun connect() { state.value = TransportState.Connected }
         override suspend fun disconnect() { state.value = TransportState.Disconnected }
 
         override suspend fun send(frame: ByteArray) {
             sentFrames.add(frame)
+            beforeSend(frame)
             for (reply in responder(frame)) push(reply)
         }
 

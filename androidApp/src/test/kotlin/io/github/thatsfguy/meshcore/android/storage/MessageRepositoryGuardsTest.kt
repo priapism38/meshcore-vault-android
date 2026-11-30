@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import io.github.thatsfguy.meshcore.android.StorageSession
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.engine.MeshEvent
+import io.github.thatsfguy.meshcore.engine.RadioSnapshot
 import io.github.thatsfguy.meshcore.platform.AndroidCryptoProvider
 import io.github.thatsfguy.meshcore.protocol.BufferWriter
 import io.github.thatsfguy.meshcore.protocol.Codes
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.junit.After
@@ -51,6 +53,119 @@ import kotlin.test.assertTrue
  */
 @RunWith(RobolectricTestRunner::class)
 class MessageRepositoryGuardsTest {
+
+    @Test
+    fun bufferedMessagesStayWithTheirOriginAfterTheRadioChanges() = runTest {
+        val repository = repo(backgroundScope)
+        val engine = MeshCoreEngine(backgroundScope, AndroidCryptoProvider(), { 1_700_000_000L })
+        val first = MinimalRadio(self)
+        engine.attach(first)
+        first.connect()
+        while (engine.selfInfo.value == null) yield()
+        val origin = engine.currentRadioSnapshot()
+        val otherKey = ByteArray(32) { 0x22 }
+        val otherHex = otherKey.joinToString("") { "%02x".format(it) }
+        val next = MinimalRadio(otherKey)
+        engine.attach(next)
+        next.connect()
+        while (engine.selfInfo.value == null) yield()
+        repository.selfKey = otherHex
+        var notifications = 0
+        repository.onNewMessage = { _, _, _, _ -> notifications++ }
+
+        repository.handle(engine, MeshEvent.DirectMessageReceived(
+            senderPrefixHex = peer.copyOfRange(0, 6).joinToString("") { "%02x".format(it) },
+            senderKeyHex = null, text = "drained before switching", timestamp = 1_700_000_100L,
+            txtType = Codes.TXT_TYPE_PLAIN, snr = null,
+        ), origin)
+
+        assertEquals(1, db.messages().countAll(selfHex))
+        assertEquals(0, db.messages().countAll(otherHex))
+        assertEquals(0, notifications, "a buffered message must not preview as the newly selected radio")
+    }
+
+    @Test
+    fun aDelayedChannelsSyncedCannotEraseTheReplacementRadiosHistory() = runTest {
+        val repository = repo(backgroundScope)
+        val engine = MeshCoreEngine(backgroundScope, AndroidCryptoProvider(), { 1_700_000_000L })
+        val first = MinimalRadio(self)
+        engine.attach(first)
+        first.connect()
+        while (engine.selfInfo.value == null) yield()
+        val origin = engine.currentRadioSnapshot().copy(channels = emptyList(), channelsKnown = true)
+        val otherKey = ByteArray(32) { 0x22 }
+        val otherHex = otherKey.joinToString("") { "%02x".format(it) }
+        val next = MinimalRadio(otherKey)
+        engine.attach(next)
+        next.connect()
+        while (engine.selfInfo.value == null) yield()
+        repository.selfKey = otherHex
+        db.channels().upsert(ChannelEntity(selfKey = otherHex, idx = 0, name = "B", pskSealed = ByteArray(0)))
+        repository.recordOutgoingChannel(0, "B", "keep this history", 1_700_000_000L, "history-b", self = otherHex)
+
+        repository.handle(engine, MeshEvent.ChannelsSynced, origin)
+        assertEquals(1, db.messages().countAll(otherHex))
+        assertEquals(1, db.channels().allOnce(otherHex).size)
+
+        // A current, authoritative empty list still reconciles normally.
+        repository.handle(engine, MeshEvent.ChannelsSynced,
+            engine.currentRadioSnapshot().copy(channels = emptyList(), channelsKnown = true))
+        assertEquals(0, db.messages().countAll(otherHex))
+        assertTrue(db.channels().allOnce(otherHex).isEmpty())
+    }
+
+    @Test
+    fun aSendBeforeTheNewRadioIdentifiesItselfNeverUsesThePreviousSelfKey() = runTest {
+        val repository = repo(backgroundScope)
+        repository.selfKey = selfHex
+        val engine = MeshCoreEngine(backgroundScope, AndroidCryptoProvider(), { 1_700_000_000L })
+        val next = MinimalRadio(ByteArray(32) { 0x22 })
+        engine.attach(next)
+        var rejection: String? = null
+        repository.log = { rejection = it }
+
+        repository.sendDirectWithRetry(engine, peer.joinToString("") { "%02x".format(it) }, "wrong actor")
+
+        assertEquals(0, db.messages().countAll(selfHex))
+        assertTrue(rejection.orEmpty().contains("not identified"))
+        assertTrue(next.sentFrames.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun switchingRadiosDuringAckWaitStopsTheServiceOwnedRetryLoop() = runTest {
+        val repository = repo(backgroundScope)
+        val engine = MeshCoreEngine(backgroundScope, AndroidCryptoProvider(), { 1_700_000_000L })
+        val first = MinimalRadio(self)
+        engine.attach(first)
+        runCurrent()
+        first.pushIdentity()
+        runCurrent()
+        repository.selfKey = selfHex
+        first.acceptMessages = true
+        val sending = launch {
+            repository.sendDirectWithRetry(engine, peer.joinToString("") { "%02x".format(it) }, "one radio only")
+        }
+        while (first.sentFrames.none { (it[0].toInt() and 0xFF) == Codes.CMD_SEND_TXT_MSG }) yield()
+        runCurrent()
+        val otherKey = ByteArray(32) { 0x22 }
+        val otherHex = otherKey.joinToString("") { "%02x".format(it) }
+        val next = MinimalRadio(otherKey)
+        engine.attach(next)
+        runCurrent()
+        next.pushIdentity()
+        runCurrent()
+        repository.selfKey = otherHex
+        advanceTimeBy(60_000)
+        runCurrent()
+        sending.join()
+
+        assertTrue(sending.isCancelled)
+        assertEquals(1, first.sentFrames.count { (it[0].toInt() and 0xFF) == Codes.CMD_SEND_TXT_MSG })
+        assertTrue(next.sentFrames.isEmpty(), "a retry or path-reset command moved to radio B")
+        assertEquals(1, db.messages().countAll(selfHex))
+        assertEquals(0, db.messages().countAll(otherHex))
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
@@ -99,13 +214,26 @@ class MessageRepositoryGuardsTest {
         override val state = MutableStateFlow(TransportState.Disconnected)
         private val _incoming = MutableSharedFlow<IncomingFrame>(extraBufferCapacity = 64)
         override val incoming: Flow<IncomingFrame> = _incoming.asSharedFlow()
+        val sentFrames = ArrayList<ByteArray>()
+        var acceptMessages = false
 
         override suspend fun connect() { state.value = TransportState.Connected }
         override suspend fun disconnect() { state.value = TransportState.Disconnected }
 
         override suspend fun send(frame: ByteArray) {
+            sentFrames += frame
             if ((frame[0].toInt() and 0xFF) == Codes.CMD_APP_START) push(selfInfoFrame(selfKey))
+            if (acceptMessages && (frame[0].toInt() and 0xFF) == Codes.CMD_SEND_TXT_MSG) {
+                val reply = BufferWriter()
+                reply.writeByte(Codes.RESP_CODE_SENT)
+                reply.writeByte(0)
+                reply.writeUInt32LE(0xABCD1234L)
+                reply.writeUInt32LE(3_000L)
+                push(reply.toBytes())
+            }
         }
+
+        fun pushIdentity() = push(selfInfoFrame(selfKey))
 
         fun push(frame: ByteArray) {
             check(_incoming.tryEmit(IncomingFrame(frame)))

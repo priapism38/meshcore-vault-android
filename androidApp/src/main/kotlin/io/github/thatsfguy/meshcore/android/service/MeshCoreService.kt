@@ -84,6 +84,7 @@ class MeshCoreService : Service() {
     @Volatile private var destroyed = false
     private val lifecycleLock = Any()
     private val isReady: Boolean get() = !destroyed && storageSession?.active == true && _readyService.value != null
+    private var messageNotifications: SessionNotifications? = null
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var storageClient: AutoCloseable? = null
     private var storageSession: StorageSession<MeshCoreDatabase>? = null
@@ -115,6 +116,7 @@ class MeshCoreService : Service() {
     private val _startupError = MutableStateFlow<String?>(null)
 
     private var supervisor: ReconnectSupervisor? = null
+    private var supervisorGeneration = 0L
     private var currentMemory: ConnectionMemory? = null
     private var usbDeviceName: String? = null
 
@@ -187,11 +189,12 @@ class MeshCoreService : Service() {
                         withContext(NonCancellable) { runCatching { closingTransport?.disconnect() } }
                     }
                 }
+                _lastError.value = null
+                _startupError.value = null
                 initializeRuntime(session.value)
                 _readyService.value = this@MeshCoreService
+                updateNotification(engine.state.value)
             }
-            _lastError.value = null
-            _startupError.value = null
             // The initial command was nonsticky while storage was opening.
             // Refresh the restart policy only now that this foreground
             // service is fully usable; a system restart must pass the same
@@ -212,6 +215,17 @@ class MeshCoreService : Service() {
 
     /** Only called after the encrypted database has opened and validated. */
     private fun initializeRuntime(db: MeshCoreDatabase) {
+        val session = checkNotNull(storageSession)
+        val manager = applicationContext.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val notifications = SessionNotifications(
+            sessionActive = { session.active },
+            cancelAll = { manager.clearMessageNotifications(MSG_CHANNEL) },
+            cancel = { manager.cancel(it) },
+        )
+        messageNotifications = notifications
+        // Keep this app-context-only listener after an ordinary service
+        // shutdown: a later storage lock must still remove its previews.
+        session.onRevoke { notifications.revoke() }
         secrets = SecretsRepository(prefs, KeystoreSecretVault())
         engine = MeshCoreEngine(
             scope = scope,
@@ -271,7 +285,7 @@ class MeshCoreService : Service() {
             engine.autoAddFlags.collect { if (it != null) repository.autoAddUsefulRepeaters(engine) }
         }
         repository.onNewMessage = { kind, peerKey, senderName, text ->
-            postMessageNotification(kind, peerKey, senderName, text)
+            postMessageNotification(notifications, kind, peerKey, senderName, text)
         }
         repository.onChannelSlotForgotten = { idx -> prefs.forgetChannelSlot(idx) }
         repository.dmOutstanding = { prefs.dmRequestsOutstanding }
@@ -285,20 +299,7 @@ class MeshCoreService : Service() {
             )
         }
         repository.onDmAccepted = { name, keyHex ->
-            scope.launch {
-                val key = io.github.thatsfguy.meshcore.util.hexToBytesOrNull(keyHex) ?: return@launch
-                // Already a contact (we asked again after a lost answer, or
-                // added them by code): re-adding would reset their route
-                // and advertised name, so only the request is closed.
-                val added = engine.contacts.value.containsKey(keyHex.lowercase()) || runCatching {
-                    engine.addContactFromCard(key, name, io.github.thatsfguy.meshcore.protocol.Codes.ADV_TYPE_CHAT)
-                }.getOrDefault(false)
-                diagnostics.log("Inbox", "DM request accepted by $name — contact added: $added")
-                if (added) {
-                    prefs.dmRequestsOutstanding = prefs.dmRequestsOutstanding
-                        .answered(name, System.currentTimeMillis() / 1000)
-                }
-            }
+            addAcceptedDmContact(name, keyHex)
         }
 
         androidx.core.content.ContextCompat.registerReceiver(
@@ -308,6 +309,32 @@ class MeshCoreService : Service() {
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         usbReceiverRegistered = true
+    }
+
+    private fun addAcceptedDmContact(name: String, keyHex: String) {
+        val radioEngine = engine
+        // The repository calls synchronously under whileCurrentRadio.
+        // Capture here, before dispatch can let another radio take over.
+        val radio = radioEngine.radioOperationContext()
+        scope.launch(radio) {
+            radioEngine.withRadioOperation {
+                val key = io.github.thatsfguy.meshcore.util.hexToBytesOrNull(keyHex)
+                    ?: return@withRadioOperation
+                // Already a contact: preserve its route and advertised name.
+                val added = radioEngine.contacts.value.containsKey(keyHex.lowercase()) || runCatching {
+                    radioEngine.addContactFromCard(key, name, io.github.thatsfguy.meshcore.protocol.Codes.ADV_TYPE_CHAT)
+                }.getOrDefault(false)
+                // The preference write is synchronous, so serialize its
+                // publication with detach as well as fencing radio commands.
+                radioEngine.whileCurrentRadio(radio) {
+                    diagnostics.log("Inbox", "DM request accepted by $name — contact added: $added")
+                    if (added) {
+                        prefs.dmRequestsOutstanding = prefs.dmRequestsOutstanding
+                            .answered(name, System.currentTimeMillis() / 1000)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -337,7 +364,7 @@ class MeshCoreService : Service() {
         startupJob?.cancel()
         storageClient?.close()
         storageClient = null
-        stopRuntime()
+        stopRuntime(clearMessagePreviews = storageSession?.active != true)
         sessionRegistration?.close()
         sessionRegistration = null
         lifecycleScope.cancel()
@@ -346,9 +373,10 @@ class MeshCoreService : Service() {
         super.onDestroy()
     }
 
-    private fun stopRuntime() {
+    private fun stopRuntime(clearMessagePreviews: Boolean = true) {
         synchronized(lifecycleLock) {
             _readyService.value = null
+            supervisorGeneration++
             supervisor?.stop()
             supervisor = null
             closingTransport = _activeTransport.value ?: closingTransport
@@ -356,6 +384,7 @@ class MeshCoreService : Service() {
             _activeTransport.value = null
             if (::scope.isInitialized) scope.cancel()
         }
+        messageNotifications?.revoke(clearExisting = clearMessagePreviews)
         if (usbReceiverRegistered) {
             unregisterReceiver(usbDetachReceiver)
             usbReceiverRegistered = false
@@ -366,8 +395,8 @@ class MeshCoreService : Service() {
     // Connection control (called from the ViewModel)
     // ------------------------------------------------------------------
 
-    fun connect(memory: ConnectionMemory) {
-        if (!isReady) return
+    fun connect(memory: ConnectionMemory) = synchronized(lifecycleLock) {
+        if (!isReady) return@synchronized
         // Per-transport enable toggles gate every path (SCOPE.md): a
         // disabled transport is never constructed at all.
         val allowed = when (memory) {
@@ -376,11 +405,11 @@ class MeshCoreService : Service() {
         }
         if (!allowed) {
             _lastError.value = "${memory.kind.uppercase()} transport is disabled in Settings"
-            return
+            return@synchronized
         }
         if (memory is ConnectionMemory.Tcp && !hasRadioNetworkPermission(this)) {
             _lastError.value = "Local network access is required. Tap Connect to grant it."
-            return
+            return@synchronized
         }
         currentMemory = memory
         usbDeviceName = null
@@ -391,27 +420,31 @@ class MeshCoreService : Service() {
         // list, so a radio could be connected and missing from Saved
         // nodes at once.
         prefs.saveNode(SavedNode.of(memory))
-        startSupervisor { attempt -> buildTransport(memory, attempt) }
+        val label = when (memory) {
+            is ConnectionMemory.Ble -> memory.name ?: memory.address
+            is ConnectionMemory.Tcp -> "${memory.host}:${memory.port} (unencrypted)"
+        }
+        startSupervisor(label) { attempt -> buildTransport(memory, attempt) }
     }
 
-    fun connectUsb(device: UsbDevice) {
-        if (!isReady) return
+    fun connectUsb(device: UsbDevice) = synchronized(lifecycleLock) {
+        if (!isReady) return@synchronized
         if (!prefs.usbEnabled) {
             _lastError.value = "USB transport is disabled in Settings"
-            return
+            return@synchronized
         }
         currentMemory = null
         usbDeviceName = device.deviceName
-        _connectionLabel.value = "USB ${device.productName ?: device.deviceName}"
-        startSupervisor {
+        startSupervisor("USB ${device.productName ?: device.deviceName}") {
             val d = UsbSerialTransport.deviceByName(this, device.deviceName)
                 ?: error("USB device no longer attached")
             UsbSerialTransport(this, d, scope)
         }
     }
 
-    fun disconnect() {
-        if (!isReady) return
+    fun disconnect() = synchronized(lifecycleLock) {
+        if (!isReady) return@synchronized
+        supervisorGeneration++
         supervisor?.stop()
         supervisor = null
         currentMemory = null
@@ -429,7 +462,6 @@ class MeshCoreService : Service() {
         attempt: ReconnectAttempt,
     ): Transport = when (memory) {
         is ConnectionMemory.Ble -> {
-            _connectionLabel.value = memory.name ?: memory.address
             BleTransport(
                 context = this,
                 device = BleTransport.deviceByAddress(this, memory.address),
@@ -445,8 +477,6 @@ class MeshCoreService : Service() {
             )
         }
         is ConnectionMemory.Tcp -> {
-            // The UI keeps flagging this link as unencrypted while up.
-            _connectionLabel.value = "${memory.host}:${memory.port} (unencrypted)"
             TcpInterface(memory.host, memory.port, scope, logger = { diagnostics.log("TCP", it) })
         }
     }
@@ -457,24 +487,38 @@ class MeshCoreService : Service() {
      * [ReconnectSupervisor] in `shared`, where it is tested against
      * fake transports without a radio or an emulator.
      */
-    private fun startSupervisor(factory: (ReconnectAttempt) -> Transport) {
-        if (!isReady) return
+    private fun startSupervisor(
+        label: String? = _connectionLabel.value,
+        factory: (ReconnectAttempt) -> Transport,
+    ) = synchronized(lifecycleLock) {
+        if (!isReady) return@synchronized
+        val generation = ++supervisorGeneration
         supervisor?.stop()
         engine.detach()
+        _activeTransport.value = null
+        _connectionLabel.value = label
         supervisor = ReconnectSupervisor(
             scope = scope,
             build = factory,
             onTransport = { raw, forEngine ->
                 synchronized(lifecycleLock) {
-                    if (!isReady) throw CancellationException("Radio service stopped")
+                    if (!isReady || generation != supervisorGeneration) {
+                        throw CancellationException("Radio connection replaced")
+                    }
                     _activeTransport.value = raw
                     engine.attach(forEngine)
                 }
             },
-            onError = { _lastError.value = it },
+            onError = { error ->
+                synchronized(lifecycleLock) {
+                    if (isReady && generation == supervisorGeneration) _lastError.value = error
+                }
+            },
             log = { diagnostics.log("Service", it) },
             now = { System.currentTimeMillis() },
-            connectionAllowed = { isReady },
+            connectionAllowed = {
+                synchronized(lifecycleLock) { isReady && generation == supervisorGeneration }
+            },
         ).also { it.start() }
     }
 
@@ -531,22 +575,33 @@ class MeshCoreService : Service() {
      */
     suspend fun <T> withRadioHandedOver(block: suspend (UpdateHandover) -> T): T =
         (storageSession ?: throw CancellationException("The radio service is not ready")).withSession {
-        if (!isReady) throw CancellationException("The radio service is not ready")
-        val memory = currentMemory
-        supervisor?.stop()
-        supervisor = null
-        _firmwareUpdateRunning.value = true
+        val (generation, memory, transport) = synchronized(lifecycleLock) {
+            if (!isReady) throw CancellationException("The radio service is not ready")
+            check(!_firmwareUpdateRunning.value) { "A firmware update is already running" }
+            val generation = ++supervisorGeneration
+            supervisor?.stop()
+            supervisor = null
+            _firmwareUpdateRunning.value = true
+            Triple(generation, currentMemory, _activeTransport.value)
+        }
         diagnostics.log("Firmware", "Radio handed over for a firmware update")
 
-        val transport = _activeTransport.value
         var released = false
         val release: suspend () -> Unit = {
-            if (!released) {
-                released = true
+            val shouldRelease = synchronized(lifecycleLock) {
+                if (released) false else {
+                    released = true
+                    // A user-selected replacement owns the engine now.
+                    if (generation == supervisorGeneration && _activeTransport.value === transport) {
+                        engine.detach()
+                        _activeTransport.value = null
+                    }
+                    true
+                }
+            }
+            if (shouldRelease) {
                 diagnostics.log("Firmware", "Releasing the companion link for the transfer")
-                engine.detach()
                 runCatching { transport?.disconnect() }
-                _activeTransport.value = null
             }
         }
         val handover = UpdateHandover(
@@ -561,15 +616,17 @@ class MeshCoreService : Service() {
         return@withSession try {
             block(handover)
         } finally {
-            _firmwareUpdateRunning.value = false
             release()
             // Come back on the same connection the user had. The node
             // may still be rebooting, which is what the supervisor's
             // backoff is for.
-            if (memory != null && isReady) {
-                currentMemory = memory
-                diagnostics.log("Firmware", "Reconnecting after the firmware update")
-                startSupervisor { attempt -> buildTransport(memory, attempt) }
+            synchronized(lifecycleLock) {
+                _firmwareUpdateRunning.value = false
+                if (memory != null && isReady && generation == supervisorGeneration) {
+                    currentMemory = memory
+                    diagnostics.log("Firmware", "Reconnecting after the firmware update")
+                    startSupervisor { attempt -> buildTransport(memory, attempt) }
+                }
             }
         }
     }
@@ -662,7 +719,7 @@ class MeshCoreService : Service() {
     }
 
     private fun updateNotification(state: EngineState) = synchronized(lifecycleLock) {
-        if (destroyed || !foregroundStarted) return@synchronized
+        if (!isReady || !foregroundStarted) return@synchronized
         val label = _connectionLabel.value
         val text = when (state) {
             EngineState.Ready -> "Connected to ${label ?: "radio"}"
@@ -694,6 +751,7 @@ class MeshCoreService : Service() {
      * channel echo or a duplicate RX-log delivery never buzzes).
      */
     private fun postMessageNotification(
+        notifications: SessionNotifications,
         kind: String,
         peerKey: String,
         senderName: String?,
@@ -776,11 +834,9 @@ class MeshCoreService : Service() {
             )
             .build()
 
-        synchronized(lifecycleLock) {
-            if (isReady) {
-                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-                    .notify(messageNotificationId(kind, peerKey), notification)
-            }
+        notifications.post(messageNotificationId(kind, peerKey)) {
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(messageNotificationId(kind, peerKey), notification)
         }
     }
 
@@ -797,7 +853,9 @@ class MeshCoreService : Service() {
     /** Run an auto-add pass now — after the rules change in settings. */
     fun autoAddUsefulRepeatersNow() {
         if (!isReady) return
-        scope.launch { repository.autoAddUsefulRepeaters(engine) }
+        val radioEngine = engine
+        val radio = radioEngine.radioOperationContext()
+        scope.launch(radio) { repository.autoAddUsefulRepeaters(radioEngine) }
     }
 
     fun clearMessageNotification(kind: String, peerKey: String) {
@@ -810,7 +868,7 @@ class MeshCoreService : Service() {
 
         /** Created with badges on, before 0.10.2; deleted on start. */
         private const val LEGACY_NOTIF_CHANNEL = "meshcore_connection"
-        private const val MSG_CHANNEL = "meshcore_messages"
+        private const val MSG_CHANNEL = MESSAGE_NOTIFICATION_CHANNEL
         private const val NOTIF_ID = 1
         private const val MSG_NOTIF_BASE = 1000
 

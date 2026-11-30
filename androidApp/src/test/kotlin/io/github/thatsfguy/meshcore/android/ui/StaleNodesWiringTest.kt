@@ -71,7 +71,7 @@ class StaleNodesWiringTest {
             "a failed removal is reported as a success",
             // Counting lives in StaleSweep (StaleSweepTest.aRefusalIsCountedAndTheRestContinue);
             // the ViewModel must report its sentence, not invent one.
-            sweepFun.trimEnd().lines().takeLast(2).map(String::trim) == listOf("result.message", "}"),
+            Regex("result\\.message\\s*(?:}\\s*)+$").containsMatchIn(sweepFun.trim()),
         )
     }
 

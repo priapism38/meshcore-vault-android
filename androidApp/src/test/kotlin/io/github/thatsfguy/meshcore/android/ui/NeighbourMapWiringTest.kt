@@ -111,7 +111,8 @@ class NeighbourMapWiringTest {
         val remove = viewModel.substringAfter("fun removeContact(").substringBefore("\n    fun ")
         assertTrue(
             "removing a node keeps its neighbour table",
-            remove.contains("db.neighbours().clear(selfKey.value, keyHex)"),
+            remove.contains("db.neighbours().clear(self, keyHex)") &&
+                remove.contains("currentRadioSnapshot().selfInfo?.publicKeyHex"),
         )
         assertTrue(
             "a local purge leaves the neighbour store behind",

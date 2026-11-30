@@ -1,11 +1,15 @@
 package io.github.thatsfguy.meshcore.transport
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -58,6 +62,8 @@ class ReconnectSupervisorTest {
             data object Hangs : Outcome
             /** Connects and stays up indefinitely. */
             data object Holds : Outcome
+            /** An OS operation that completes after its caller was canceled. */
+            data class Late(val release: CompletableDeferred<Unit>, val failure: String? = null) : Outcome
         }
 
         val _state = MutableStateFlow(TransportState.Disconnected)
@@ -80,6 +86,11 @@ class ReconnectSupervisorTest {
                     throw IllegalStateException(outcome.message)
                 }
                 Outcome.Hangs -> CompletableDeferred<Unit>().await()
+                is Outcome.Late -> {
+                    withContext(NonCancellable) { outcome.release.await() }
+                    outcome.failure?.let { throw IllegalStateException(it) }
+                    _state.value = TransportState.Connected
+                }
             }
         }
 
@@ -466,5 +477,117 @@ class ReconnectSupervisorTest {
             )
         }
         assertEquals(ReconnectSupervisor.MAX_BACKOFF_MS, ReconnectSupervisor.backoffMs(Int.MAX_VALUE))
+    }
+
+    @Test
+    fun aReplacedConnectCannotClearTheNewConnectionsError() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val old = FakeTransport(FakeTransport.Outcome.Late(release))
+        val replacement = FakeTransport(FakeTransport.Outcome.Fails(0, "new connection failed"))
+        val h = Harness(this)
+        h.script = { if (h.built.size == 1) old else replacement }
+        h.supervisor.start()
+        runCurrent()
+        h.supervisor.start()
+        runCurrent()
+        assertEquals<List<String?>>(listOf("new connection failed"), h.errors)
+
+        release.complete(Unit)
+        runCurrent()
+        assertEquals<List<String?>>(listOf("new connection failed"), h.errors)
+        assertEquals(1, old.disconnectCalls)
+        assertEquals(2, h.built.size)
+        h.supervisor.stop()
+    }
+
+    @Test
+    fun aReplacedConnectCannotPublishALateFailure() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val old = FakeTransport(FakeTransport.Outcome.Late(release, "old failure"))
+        val h = Harness(this)
+        h.script = { if (h.built.size == 1) old else FakeTransport(FakeTransport.Outcome.Holds) }
+        h.supervisor.start()
+        runCurrent()
+        h.supervisor.start()
+        runCurrent()
+        release.complete(Unit)
+        runCurrent()
+
+        assertEquals<List<String?>>(listOf(null), h.errors)
+        assertEquals(1, old.disconnectCalls)
+        assertEquals(TransportState.Connected, h.attached.last().state.value)
+        h.supervisor.stop()
+    }
+
+    @Test
+    fun aBuildReturningAfterReplacementIsReleasedWithoutPublication() = runTest {
+        val old = FakeTransport(FakeTransport.Outcome.Holds)
+        val replacement = FakeTransport(FakeTransport.Outcome.Holds)
+        val attached = mutableListOf<Transport>()
+        var first = true
+        lateinit var supervisor: ReconnectSupervisor
+        supervisor = ReconnectSupervisor(
+            scope = backgroundScope,
+            build = {
+                if (first) {
+                    first = false
+                    supervisor.start()
+                    old
+                } else replacement
+            },
+            onTransport = { raw, _ -> attached += raw },
+            onError = {}, log = {}, now = { testScheduler.currentTime },
+        )
+        supervisor.start()
+        runCurrent()
+
+        assertEquals<List<Transport>>(listOf(replacement), attached)
+        assertEquals(0, old.connectCalls)
+        assertEquals(1, old.disconnectCalls)
+        assertEquals(1, replacement.connectCalls)
+        assertTrue(supervisor.running)
+        supervisor.stop()
+    }
+
+    @Test
+    fun anImmediateDispatcherCanStopDuringPublication() = runTest {
+        val transport = FakeTransport(FakeTransport.Outcome.Holds)
+        lateinit var supervisor: ReconnectSupervisor
+        supervisor = ReconnectSupervisor(
+            scope = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler)),
+            build = { transport },
+            onTransport = { _, _ -> supervisor.stop() },
+            onError = {}, log = {}, now = { testScheduler.currentTime },
+        )
+        supervisor.start()
+        runCurrent()
+
+        assertTrue(!supervisor.running)
+        assertEquals(0, transport.connectCalls)
+        assertEquals(1, transport.disconnectCalls)
+    }
+
+    @Test
+    fun revocationDuringANonCancellableConnectPreventsSuccessPublication() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val transport = FakeTransport(FakeTransport.Outcome.Late(release))
+        var allowed = true
+        val errors = mutableListOf<String?>()
+        val supervisor = ReconnectSupervisor(
+            scope = backgroundScope,
+            build = { transport },
+            onTransport = { _, _ -> },
+            onError = { errors += it }, log = {}, now = { testScheduler.currentTime },
+            connectionAllowed = { allowed },
+        )
+        supervisor.start()
+        runCurrent()
+        allowed = false
+        release.complete(Unit)
+        runCurrent()
+
+        assertTrue(errors.isEmpty())
+        assertEquals(1, transport.disconnectCalls)
+        assertTrue(!supervisor.running)
     }
 }

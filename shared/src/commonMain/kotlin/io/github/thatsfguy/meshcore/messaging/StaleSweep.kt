@@ -5,6 +5,7 @@ import io.github.thatsfguy.meshcore.presentation.NodeListItem
 import io.github.thatsfguy.meshcore.presentation.StaleNodes
 import io.github.thatsfguy.meshcore.util.RelativeTime
 import io.github.thatsfguy.meshcore.util.hexToBytesOrNull
+import kotlinx.coroutines.CancellationException
 
 /**
  * Carrying out a stale-node sweep: remove each chosen node from the
@@ -26,7 +27,13 @@ class StaleSweep(private val radio: Radio) {
         val removed = ArrayList<String>()
         var failed = 0
         for (node in sweep.remove) {
-            val gone = runCatching { radio.remove(node.keyHex) }.getOrDefault(false)
+            val gone = try {
+                radio.remove(node.keyHex)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                false
+            }
             if (gone) removed += node.keyHex else failed++
         }
         return Result(removed, StaleNodes.outcome(removed.size, failed))

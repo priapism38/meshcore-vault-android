@@ -8,6 +8,7 @@ import io.github.thatsfguy.meshcore.protocol.Codes
 import io.github.thatsfguy.meshcore.protocol.ReactionRouting
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.engine.MeshEvent
+import io.github.thatsfguy.meshcore.engine.RadioSnapshot
 import io.github.thatsfguy.meshcore.model.Channel
 import io.github.thatsfguy.meshcore.model.Contact
 import io.github.thatsfguy.meshcore.protocol.MessageRepeats
@@ -22,7 +23,13 @@ import io.github.thatsfguy.meshcore.protocol.Retention
 import io.github.thatsfguy.meshcore.protocol.AckTimeout
 import io.github.thatsfguy.meshcore.protocol.SendRetry
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -44,6 +51,14 @@ class MessageRepository internal constructor(
 
     private suspend fun <R> withSession(block: suspend () -> R): R =
         if (session == null) block() else session.withSession { block() }
+
+    private inline fun <T> runCatchingRadio(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        Result.failure(error)
+    }
     /** The radio currently attached — set by the service on SELF_INFO. */
     @Volatile var selfKey: String = ""
 
@@ -70,7 +85,7 @@ class MessageRepository internal constructor(
      * failed this session. [throttle] skips a pass run within the last
      * minute, for triggers that fire on every message.
      */
-    suspend fun autoAddUsefulRepeaters(engine: MeshCoreEngine, throttle: Boolean = false): Unit = withSession {
+    suspend fun autoAddUsefulRepeaters(engine: MeshCoreEngine, throttle: Boolean = false): Unit = engine.withRadioOperation { withSession {
         val rules = repeaterRules()
         if (!rules.any) return@withSession
         val now = System.currentTimeMillis()
@@ -102,7 +117,7 @@ class MessageRepository internal constructor(
                 val signals = RepeaterSignals.signalsFor(key, node.minHops, counts, known)
                 val payload = node.advertHex.chunked(2)
                     .mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
-                val outcome = runCatching { engine.addContactFromAdvert(payload) }
+                val outcome = runCatchingRadio { engine.addContactFromAdvert(payload) }
                     .getOrDefault(MeshCoreEngine.AddOutcome.Failed)
                 log(
                     "auto-add repeater ${key.take(8)} " +
@@ -116,7 +131,7 @@ class MessageRepository internal constructor(
                 }
             }
         }
-    }
+    } }
 
     /**
      * Blocked sender keys and filtered channel names, refreshed from
@@ -199,22 +214,24 @@ class MessageRepository internal constructor(
             // Repair the history once the radio says how wide a hop is.
             // Distinct: DEVICE_INFO is re-read on every reconnect and
             // the sweep touches every row.
-            var repairedAt = PathHistoryHygiene.WIDTH_UNKNOWN
-            engine.deviceInfo.collect { info ->
+            var repairedAt: Pair<String, Int>? = null
+            engine.radioSnapshots.map { Triple(it.context, it.selfInfo?.publicKeyHex, it.deviceInfo) }
+                .distinctUntilChanged().collect { (context, self, info) ->
                 val width = info?.pathHashByteWidth?.takeIf { it in 1..4 } ?: return@collect
-                val self = resolveSelfKey(engine)
-                if (self.isEmpty() || width == repairedAt) return@collect
-                repairedAt = width
-                repairPathHistory(self, width)
+                if (self.isNullOrEmpty() || self to width == repairedAt) return@collect
+                withCurrentRadio(engine, context) {
+                    repairPathHistory(self, width)
+                    repairedAt = self to width
+                }
             }
         }
         scope.launch {
-            engine.meshEvents.collect { event -> handle(engine, event) }
+            engine.radioMeshEvents.collect { sourced -> handle(engine, sourced.event, sourced.radio) }
         }
         scope.launch {
-            engine.contacts.collect { contacts ->
-                val self = resolveSelfKey(engine)
-                if (self.isNotEmpty() && contacts.isNotEmpty()) {
+            engine.radioSnapshots.map { Triple(it.context, it.selfInfo?.publicKeyHex, it.contacts) }
+                .distinctUntilChanged().collect { (context, self, contacts) ->
+                if (!self.isNullOrEmpty() && contacts.isNotEmpty()) withCurrentRadio(engine, context) {
                     // Preserve local-only fields (unread, lastMessageAt)
                     // across the radio-authoritative refresh.
                     val existing = db.contacts().allOnce(self).associateBy { it.keyHex }
@@ -256,9 +273,9 @@ class MessageRepository internal constructor(
             }
         }
         scope.launch {
-            engine.channels.collect { channels ->
-                val self = resolveSelfKey(engine)
-                if (self.isEmpty()) return@collect
+            engine.radioSnapshots.map { Triple(it.context, it.selfInfo?.publicKeyHex, it.channelsKnown to it.channels) }
+                .distinctUntilChanged().collect { (context, self, slots) ->
+                if (self.isNullOrEmpty()) return@collect
                 // Only a list read from THIS radio. Until this session's
                 // first sweep completes, [MeshCoreEngine.channels] can
                 // still hold the previous radio's slots (a single slot
@@ -267,9 +284,22 @@ class MessageRepository internal constructor(
                 // radios use differently. The sweep that sets the flag
                 // also emits ChannelsSynced, which [handle] reconciles
                 // on, so an emission this guard skips is not lost.
-                if (!engine.channelsKnown) return@collect
-                reconcileChannels(self, channels)
+                if (!slots.first) return@collect
+                withCurrentRadio(engine, context) { reconcileChannels(self, slots.second) }
             }
+        }
+    }
+
+    /** Revoking one radio's work must leave the long-lived collector available for the next. */
+    private suspend fun withCurrentRadio(
+        engine: MeshCoreEngine,
+        context: kotlin.coroutines.CoroutineContext,
+        block: suspend () -> Unit,
+    ) {
+        try {
+            withContext(context) { engine.withRadioOperation { block() } }
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -336,9 +366,12 @@ class MessageRepository internal constructor(
      * preferences. Used by the reconcile above and by deleting a channel.
      */
     suspend fun forgetChannelSlot(self: String, idx: Int): Unit = withSession {
+        val engine = engineRef
+        val radio = engine?.currentRadioSnapshot()?.context
         db.messages().clearThread(self, KIND_CHANNEL, idx.toString())
         db.channels().delete(self, idx)
-        onChannelSlotForgotten(idx)
+        if (engine == null || radio == null) onChannelSlotForgotten(idx)
+        else engine.whileCurrentRadio(radio) { onChannelSlotForgotten(idx) }
     }
 
     /**
@@ -401,7 +434,7 @@ class MessageRepository internal constructor(
     }
 
     /** Internal for tests: the self-key guard has no other seam. */
-    internal suspend fun handle(engine: MeshCoreEngine, event: MeshEvent): Unit = withSession {
+    internal suspend fun handle(engine: MeshCoreEngine, event: MeshEvent, radio: RadioSnapshot? = null): Unit = withSession {
         // Through resolveSelfKey, not the raw field: [selfKey] is
         // assigned by the service from a different coroutine collecting
         // the same flow, so reading it here raced — and on this path
@@ -409,8 +442,11 @@ class MessageRepository internal constructor(
         // inbound message is dropped and never stored. The engine's own
         // SELF_INFO is authoritative and is already set by the time any
         // message event can exist.
-        val self = resolveSelfKey(engine)
+        val self = if (radio == null) resolveSelfKey(engine) else radio.selfInfo?.publicKeyHex.orEmpty()
         if (self.isEmpty()) return@withSession
+        val notifyCurrent: (() -> Unit) -> Unit = { action ->
+            if (radio == null) action() else engine.whileCurrentRadio(radio.context, action)
+        }
         when (event) {
             is MeshEvent.DirectMessageReceived -> {
                 val peer = event.senderKeyHex ?: event.senderPrefixHex
@@ -457,7 +493,7 @@ class MessageRepository internal constructor(
                         is ReactionOutcome.Applied -> {
                             if (Inbox.shouldBumpUnread(activeThread, KIND_DM, peer)) {
                                 db.contacts().bumpUnread(self, peer, System.currentTimeMillis())
-                                notifyReaction(KIND_DM, peer, event.roomAuthorLabel, r)
+                                notifyCurrent { notifyReaction(KIND_DM, peer, event.roomAuthorLabel, r) }
                             }
                             return@withSession
                         }
@@ -522,7 +558,7 @@ class MessageRepository internal constructor(
                 }
                 if (notify) {
                     db.contacts().bumpUnread(self, peer, System.currentTimeMillis())
-                    onNewMessage?.invoke(KIND_DM, peer, event.roomAuthorLabel, event.text)
+                    notifyCurrent { onNewMessage?.invoke(KIND_DM, peer, event.roomAuthorLabel, event.text) }
                 } else if (inserted != -1L &&
                     Inbox.shouldBumpUnread(activeThread, KIND_DM, peer)
                 ) {
@@ -533,7 +569,7 @@ class MessageRepository internal constructor(
             }
 
             is MeshEvent.OwnDirectRepeatHeard ->
-                noteDirectRepeat(event.destHash, event.pathHex, event.hashWidth)
+                noteDirectRepeat(event.destHash, event.pathHex, event.hashWidth, self)
 
             is MeshEvent.ChannelMessageReceived -> {
                 // A NOISE FILTER, not a block: the name is unauthenticated
@@ -547,7 +583,7 @@ class MessageRepository internal constructor(
                 // stored below, and the thread renders it as a line.
                 (io.github.thatsfguy.meshcore.presentation.DmRequest.parse(event.text)
                     as? io.github.thatsfguy.meshcore.presentation.DmRequest.Parsed.Request)?.let { req ->
-                    onDmRequestSeen?.invoke(event.senderName, req, System.currentTimeMillis() / 1000)
+                    notifyCurrent { onDmRequestSeen?.invoke(event.senderName, req, System.currentTimeMillis() / 1000) }
                 }
                 (io.github.thatsfguy.meshcore.presentation.DmRequest.parse(event.text)
                     as? io.github.thatsfguy.meshcore.presentation.DmRequest.Parsed.Accept)?.let { reply ->
@@ -555,12 +591,12 @@ class MessageRepository internal constructor(
                         reply,
                         event.senderName,
                         null,
-                        selfKey,
+                        self,
                         dmOutstanding(),
                         System.currentTimeMillis() / 1000,
                     )
                     if (action is io.github.thatsfguy.meshcore.presentation.DmRequest.Action.TheyAccepted) {
-                        onDmAccepted?.invoke(action.accepterName, action.accepterKeyHex)
+                        notifyCurrent { onDmAccepted?.invoke(action.accepterName, action.accepterKeyHex) }
                     }
                 }
                 val channelKey = event.channelIndex.toString()
@@ -581,7 +617,7 @@ class MessageRepository internal constructor(
                                 event.channelIndex,
                                 System.currentTimeMillis(),
                             )
-                            notifyReaction(KIND_CHANNEL, channelKey, event.senderName, r)
+                            notifyCurrent { notifyReaction(KIND_CHANNEL, channelKey, event.senderName, r) }
                         }
                         return@withSession
                     }
@@ -614,7 +650,9 @@ class MessageRepository internal constructor(
                 val width = event.arrivalHashWidth
                 if (path != null && width != null) {
                     // A new route may make a heard repeater worth adding.
-                    scope.launch { autoAddUsefulRepeaters(engine, throttle = true) }
+                    scope.launch(radio?.context ?: engine.radioOperationContext()) {
+                        autoAddUsefulRepeaters(engine, throttle = true)
+                    }
                     // An echo of a message WE sent is not an arrival —
                     // it is a repeat, and the two mean opposite
                     // directions. Route it to the repeat column instead,
@@ -646,10 +684,10 @@ class MessageRepository internal constructor(
                 }
                 if (notify) {
                     db.channels().bumpUnread(self, event.channelIndex, System.currentTimeMillis())
-                    onNewMessage?.invoke(
+                    notifyCurrent { onNewMessage?.invoke(
                         KIND_CHANNEL, event.channelIndex.toString(),
                         event.senderName, event.text,
-                    )
+                    ) }
                 }
             }
 
@@ -663,7 +701,7 @@ class MessageRepository internal constructor(
                 // The radio updates its own record here; this keeps our
                 // cache of that record in step without waiting for the
                 // next connection to re-read the whole list.
-                if (engine.contacts.value.containsKey(keyHex)) {
+                if ((radio?.contacts ?: engine.contacts.value).containsKey(keyHex)) {
                     db.contacts().refreshFromAdvert(
                         selfKey = self,
                         keyHex = keyHex,
@@ -700,13 +738,13 @@ class MessageRepository internal constructor(
                     ),
                 )
                 if (event.advert.type == Codes.ADV_TYPE_REPEATER) {
-                    scope.launch { autoAddUsefulRepeaters(engine) }
+                    scope.launch(radio?.context ?: engine.radioOperationContext()) { autoAddUsefulRepeaters(engine) }
                 }
             }
 
             is MeshEvent.MessageDelivered -> {
                 db.messages().updateStatusByAck(self, event.ackHash, MessageStatus.Delivered.ordinal)
-                scorePath(event.ackHash, delivered = true)
+                scorePath(event.ackHash, delivered = true, self = self)
             }
 
             // The radio made room for a newcomer. The contacts collector
@@ -729,7 +767,11 @@ class MessageRepository internal constructor(
 
             // A complete channel sweep of this radio — the one list the
             // channels collector may have skipped (see its guard).
-            is MeshEvent.ChannelsSynced -> reconcileChannels(self, engine.channels.value)
+            is MeshEvent.ChannelsSynced -> if (radio == null) {
+                reconcileChannels(self, engine.channels.value)
+            } else withCurrentRadio(engine, radio.context) {
+                reconcileChannels(self, radio.channels)
+            }
 
             else -> Unit
         }
@@ -962,13 +1004,14 @@ class MessageRepository internal constructor(
         text: String,
         timestamp: Long,
         txtType: Int = 0,
+        self: String = selfKey,
     ): Long = withSession {
         // Any outgoing traffic marks the node as interacted-with (drives
         // the Nodes tab's recency sort).
-        db.contacts().touchLastMessage(selfKey, peerKeyHex, System.currentTimeMillis())
+        db.contacts().touchLastMessage(self, peerKeyHex, System.currentTimeMillis())
         return@withSession db.messages().insert(
             MessageEntity(
-                selfKey = selfKey,
+                selfKey = self,
                 kind = KIND_DM,
                 peerKey = peerKeyHex,
                 senderName = null,
@@ -1006,11 +1049,12 @@ class MessageRepository internal constructor(
         text: String,
         timestamp: Long,
         contentKey: String,
+        self: String = selfKey,
     ): Long = withSession {
-        db.channels().touchLastMessage(selfKey, channelIndex, System.currentTimeMillis())
+        db.channels().touchLastMessage(self, channelIndex, System.currentTimeMillis())
         return@withSession db.messages().insert(
             MessageEntity(
-                selfKey = selfKey,
+                selfKey = self,
                 kind = KIND_CHANNEL,
                 peerKey = channelIndex.toString(),
                 senderName = selfName,
@@ -1063,12 +1107,16 @@ class MessageRepository internal constructor(
         text: String,
         maxAttempts: Int = SendRetry.DEFAULT_MAX_ATTEMPTS,
         floodFallbackEnabled: Boolean = true,
-    ): Unit = withSession {
-        val self = selfKey
+    ): Unit = engine.withRadioOperation { withSession {
+        val self = engine.currentRadioSnapshot().selfInfo?.publicKeyHex
+            ?: run {
+                log("Direct message not sent: the connected radio has not identified itself yet")
+                return@withSession
+            }
         val key = peerKeyHex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
         if (key.size < 6) return@withSession
         val timestamp = System.currentTimeMillis() / 1000
-        val rowId = recordOutgoingDm(peerKeyHex, text, timestamp)
+        val rowId = recordOutgoingDm(peerKeyHex, text, timestamp, self = self)
 
         // The path in force right now — what we credit or blame.
         val contact = engine.contacts.value[peerKeyHex]
@@ -1130,10 +1178,10 @@ class MessageRepository internal constructor(
                         // Clearing the path is what makes this stick: the radio
                         // floods this send AND has no dead route left to reuse,
                         // so the reply teaches it a live one.
-                        runCatching { engine.resetPath(key) }
+                        runCatchingRadio { engine.resetPath(key) }
                     }
 
-                    val sent = runCatching {
+                    val sent = runCatchingRadio {
                         engine.sendDirectMessage(
                             key, text, attempt = attempt, timestampSeconds = timestamp,
                         )
@@ -1157,11 +1205,11 @@ class MessageRepository internal constructor(
                         // A flood delivering says nothing good about the path we
                         // just threw away, so only a stored-path attempt scores.
                         if (scores && (pathHex.isNotEmpty() || attempt == 0)) {
-                            scorePathDirect(peerKeyHex, pathHex, true)
+                            scorePathDirect(self, peerKeyHex, pathHex, true)
                         }
                         return@coroutineScope
                     }
-                    if (scores) scorePathDirect(peerKeyHex, pathHex, false)
+                    if (scores) scorePathDirect(self, peerKeyHex, pathHex, false)
                     attempt++
                     if (attempt < maxAttempts) {
                         kotlinx.coroutines.delay(1_000L * attempt)
@@ -1190,11 +1238,11 @@ class MessageRepository internal constructor(
                 watcher.cancel()
             }
         }
-    }
+    } }
 
     /** Score a path directly (retry path knows its route without an ack map). */
-    private suspend fun scorePathDirect(contactKey: String, pathHex: String, delivered: Boolean) {
-        val row = db.paths().get(selfKey, contactKey, pathHex) ?: newPathRow(contactKey, pathHex)
+    private suspend fun scorePathDirect(self: String, contactKey: String, pathHex: String, delivered: Boolean) {
+        val row = db.paths().get(self, contactKey, pathHex) ?: newPathRow(contactKey, pathHex, self = self)
         db.paths().upsert(
             if (delivered) {
                 row.copy(successes = row.successes + 1, lastWorkedAt = System.currentTimeMillis())
@@ -1303,9 +1351,9 @@ class MessageRepository internal constructor(
     }
 
     /** Credit (or debit) the path an ack was sent over. */
-    suspend fun scorePath(ackHash: Long, delivered: Boolean): Unit = withSession {
+    suspend fun scorePath(ackHash: Long, delivered: Boolean, self: String = selfKey): Unit = withSession {
         val (contactKey, pathHex) = ackPaths.remove(ackHash) ?: return@withSession
-        val row = db.paths().get(selfKey, contactKey, pathHex) ?: newPathRow(contactKey, pathHex)
+        val row = db.paths().get(self, contactKey, pathHex) ?: newPathRow(contactKey, pathHex, self = self)
         db.paths().upsert(
             if (delivered) {
                 row.copy(
@@ -1343,10 +1391,9 @@ class MessageRepository internal constructor(
      * means we do not know which message was carried — and a repeat
      * count on the wrong message looks exactly like a right one.
      */
-    suspend fun noteDirectRepeat(destHash: Int, pathHex: String, width: Int): Unit = withSession {
+    suspend fun noteDirectRepeat(destHash: Int, pathHex: String, width: Int, self: String = selfKey): Unit = withSession {
         // `selfKey ?: return` was elvis on a non-null String — the guard
         // never fired, and the query below ran against "".
-        val self = selfKey
         if (self.isEmpty()) return@withSession
         val now = System.currentTimeMillis()
         val recent = db.messages().recentOutgoingDms(self, now - DM_REPEAT_WINDOW_MS)
@@ -1370,9 +1417,9 @@ class MessageRepository internal constructor(
         noteRepeat(row, pathHex, width)
     }
 
-    suspend fun markChannelResult(contentKey: String, accepted: Boolean): Unit = withSession {
+    suspend fun markChannelResult(contentKey: String, accepted: Boolean, self: String = selfKey): Unit = withSession {
         db.messages().updateStatusByContentKey(
-            selfKey, contentKey,
+            self, contentKey,
             if (accepted) MessageStatus.Sent.ordinal else MessageStatus.Failed.ordinal,
         )
     }

@@ -32,6 +32,47 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalCoroutinesApi::class)
 class StorageReadinessTest {
     @Test
+    fun denialClearsPreviewsWithoutAServiceAndCallbackFailureCannotPreventLock() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val authorization = StorageAuthorization.Memory()
+        var denied = 0
+        var closes = 0
+        val readiness = StorageReadiness(this, { Any() }, dispatcher,
+            close = { closes++ }, authorization = authorization,
+            onDenied = { denied++; error("notification binder unavailable") })
+        readiness.retry()
+        advanceUntilIdle()
+        readiness.lock().await()
+
+        assertTrue(denied > 0)
+        assertEquals(1, closes)
+        assertFalse(authorization.isAuthorized())
+        assertIs<StorageOpenState.Locked>(readiness.state.value)
+    }
+
+    @Test
+    fun unavailableAndPersistentlyLockedColdStartsInvokeDenialCleanup() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var unavailableCleanup = 0
+        val unavailable = StorageReadiness<Any>(this,
+            { throw StorageUnavailableException(StorageFailureReason.DEVICE_LOCKED) }, dispatcher,
+            onDenied = { unavailableCleanup++ })
+        unavailable.retry()
+        advanceUntilIdle()
+        assertEquals(1, unavailableCleanup)
+        assertIs<StorageOpenState.Unavailable>(unavailable.state.value)
+
+        var lockedCleanup = 0
+        val authorization = StorageAuthorization.Memory().apply { revoke() }
+        val locked = StorageReadiness(this, { Any() }, dispatcher,
+            authorization = authorization, onDenied = { lockedCleanup++ })
+        locked.retry()
+        advanceUntilIdle()
+        assertEquals(1, lockedCleanup)
+        assertIs<StorageOpenState.Locked>(locked.state.value)
+    }
+
+    @Test
     fun cancellingAQueuedLockReceiptCannotCancelRevocationOrClose() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val authorization = StorageAuthorization.Memory()

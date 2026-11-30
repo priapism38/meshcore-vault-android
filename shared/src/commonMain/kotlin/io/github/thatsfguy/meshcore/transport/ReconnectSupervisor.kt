@@ -2,6 +2,7 @@ package io.github.thatsfguy.meshcore.transport
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -81,7 +82,11 @@ class ReconnectSupervisor(
     /** Restart the loop, dropping any attempt already in flight. */
     fun start() {
         stop()
-        job = scope.launch { run() }
+        // Install ownership before an immediate dispatcher can run callbacks.
+        scope.launch(start = CoroutineStart.LAZY) { run() }.also {
+            job = it
+            it.start()
+        }
     }
 
     fun stop() {
@@ -92,13 +97,13 @@ class ReconnectSupervisor(
     private suspend fun run() {
         var failures = 0
         while (true) {
-            currentCoroutineContext().ensureActive()
-            if (!connectionAllowed()) throw CancellationException("Radio session closed")
+            ensureAllowed()
             val transport = try {
                 build(ReconnectAttempt(failures))
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
+                ensureAllowed()
                 onError(t.message)
                 log("Transport build failed: ${t.message}")
                 failures++
@@ -110,10 +115,13 @@ class ReconnectSupervisor(
             var upAt: Long? = null
             val watched = WriteWatchedTransport(transport)
             try {
+                // A factory or connect implementation may finish despite
+                // cancellation. Never let the superseded attempt publish.
+                ensureAllowed()
                 onTransport(transport, watched)
-                currentCoroutineContext().ensureActive()
-                if (!connectionAllowed()) throw CancellationException("Radio session closed")
+                ensureAllowed()
                 transport.connect()
+                ensureAllowed()
                 upAt = now()
                 watched.arm()
                 onError(null)
@@ -128,18 +136,24 @@ class ReconnectSupervisor(
                 if (dead != null) log("Write failed on a link that said it was up: ${dead.message}")
                 throw LinkDownException()
             } catch (t: CancellationException) {
-                withContext(NonCancellable) { runCatching { transport.disconnect() } }
                 throw t
             } catch (t: Throwable) {
+                ensureAllowed()
                 if (t !is LinkDownException) onError(t.message)
                 log("Link down: ${t.message ?: "disconnected"}")
+            } finally {
+                withContext(NonCancellable) { runCatching { transport.disconnect() } }
             }
-            runCatching { transport.disconnect() }
 
             val heldMs = upAt?.let { now() - it } ?: -1L
             failures = if (heldMs >= HELD_LONG_ENOUGH_MS) 0 else failures + 1
             delay(backoffMs(failures))
         }
+    }
+
+    private suspend fun ensureAllowed() {
+        currentCoroutineContext().ensureActive()
+        if (!connectionAllowed()) throw CancellationException("Radio session closed")
     }
 
     private class LinkDownException : Exception()
