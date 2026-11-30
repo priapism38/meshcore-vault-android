@@ -114,7 +114,10 @@ Check it with `apksigner verify --print-certs <apk>` (Android SDK build-tools), 
 an app such as AppVerifier. Android will also refuse to install an update signed with any other key
 over an existing install.
 
-Requires **Android 8.0 (API 26)** or newer.
+The APK declares **Android 8.0 (API 26)** as its installation minimum. The hardened vault
+also requires a secure screen lock and a Keystore that can verify the wrapping key's
+device-lock protection. Among the versions tested, API 36.1 and 37.0 opened the vault
+with a PIN. API 36.0 refused to open it even with a PIN. [Android compatibility results](docs/android-vault-compatibility.md)
 
 ## Which LoRa radios does it work with?
 
