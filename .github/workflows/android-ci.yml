@@ -78,7 +78,7 @@ jobs:
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
           timeout 5m adb wait-for-device
           set -x
-          timeout 8m bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 && "$(adb shell cmd user is-user-unlocked 0 | tr -d "\r")" == true ]]; do sleep 3; done'
+          timeout 8m bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]] && adb shell am get-started-user-state 0 | grep -q RUNNING_UNLOCKED; do sleep 3; done'
           adb shell am wait-for-broadcast-idle
           test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
           adb shell input keyevent KEYCODE_WAKEUP
