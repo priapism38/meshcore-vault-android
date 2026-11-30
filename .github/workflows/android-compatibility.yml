@@ -1,0 +1,156 @@
+name: Android compatibility
+
+# A push starts this branch-only matrix. Use Actions' Re-run jobs for retries;
+# workflow_dispatch cannot start a workflow absent from the default branch.
+on:
+  push:
+    branches: [hardening/android-compatibility]
+    paths:
+      - 'androidApp/**'
+      - 'shared/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'gradlew*'
+      - 'tools/run-android-compatibility.sh'
+      - 'tools/android-compatibility/**'
+      - '.github/workflows/android-compatibility.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: Android ${{ matrix.api }} / ${{ matrix.screen-lock }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ['36.0', '36.1', '37.0']
+        screen-lock: [pin, none]
+    env:
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Choose evidence and APK folders
+        run: |
+          echo "COMPAT_LOG_DIR=$RUNNER_TEMP/android-compatibility" >> "$GITHUB_ENV"
+          echo "COMPAT_APK_DIR=$RUNNER_TEMP/android-compatibility-apks" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+
+      - name: Install Android compile SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;34.0.0' 'platforms;android-37.1' 'build-tools;36.0.0'
+          test -f "$ANDROID_HOME/platforms/android-37.1/android.jar"
+
+      - name: Check out original upstream app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: thatSFguy/meshcore-mobile-app
+          ref: ccc6cd0d3a48e670d66d36da4ce34130a2dcab1d
+          path: legacy-app
+          persist-credentials: false
+
+      - name: Build original app and seed instrumentation
+        run: |
+          set -euo pipefail
+          mkdir -p "$COMPAT_LOG_DIR" "$COMPAT_APK_DIR/old" "$COMPAT_APK_DIR/new"
+          test "$(git -C legacy-app rev-parse HEAD)" = ccc6cd0d3a48e670d66d36da4ce34130a2dcab1d
+          test -z "$(git -C legacy-app status --porcelain)"
+          git -C legacy-app rev-parse HEAD | tee "$COMPAT_LOG_DIR/upstream-revision.txt"
+          for source_file in androidApp/build.gradle.kts gradlew; do
+            printf '%s: ' "$source_file"
+            git -C legacy-app show "HEAD:$source_file" | sha256sum
+          done | tee "$COMPAT_LOG_DIR/upstream-original-sha256.txt"
+          # Add only a test fixture and x86_64 to the disposable DEBUG build.
+          # All upstream production storage/schema/dependency code stays stock.
+          seed_dir=legacy-app/androidApp/src/androidTest/kotlin/io/github/thatsfguy/meshcore/android/storage
+          mkdir -p "$seed_dir"
+          cp tools/android-compatibility/LegacyInstallSeedTest.kt "$seed_dir/"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('legacy-app/androidApp/build.gradle.kts')
+          text = path.read_text()
+          marker = '            versionNameSuffix = "-debug"'
+          assert text.count(marker) == 1, 'Upstream debug build definition changed'
+          text = text.replace(marker, marker + '\n            ndk { abiFilters += "x86_64" }')
+          path.write_text(text)
+          # The original Windows-authored wrapper may retain CRLF on Linux.
+          wrapper = Path('legacy-app/gradlew')
+          wrapper.write_bytes(wrapper.read_bytes().replace(b'\r\n', b'\n'))
+          PY
+          git -C legacy-app diff -- androidApp/build.gradle.kts | tee "$COMPAT_LOG_DIR/upstream-build-only.diff"
+          sha256sum tools/android-compatibility/LegacyInstallSeedTest.kt "$seed_dir/LegacyInstallSeedTest.kt" | tee "$COMPAT_LOG_DIR/upstream-seed-sha256.txt"
+          chmod +x legacy-app/gradlew
+          (cd legacy-app && ./gradlew :androidApp:assembleDebug :androidApp:assembleDebugAndroidTest -PversionCode=1 --console=plain) 2>&1 | tee "$COMPAT_LOG_DIR/old-build.txt"
+          (cd legacy-app && ./gradlew --stop)
+          cp legacy-app/androidApp/build/outputs/apk/debug/androidApp-debug.apk "$COMPAT_APK_DIR/old/app.apk"
+          cp legacy-app/androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk "$COMPAT_APK_DIR/old/test.apk"
+
+      - name: Build compatibility APKs
+        run: |
+          set -euo pipefail
+          mkdir -p "$COMPAT_LOG_DIR"
+          ./gradlew :androidApp:assembleDebug :androidApp:assembleDebugAndroidTest -PversionCode=2 --console=plain 2>&1 | tee "$COMPAT_LOG_DIR/build.txt"
+          # Leave memory available for the 6 GB emulator, as in the vault job.
+          ./gradlew --stop
+          cp androidApp/build/outputs/apk/debug/androidApp-debug.apk "$COMPAT_APK_DIR/new/app.apk"
+          cp androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk "$COMPAT_APK_DIR/new/test.apk"
+          (cd "$COMPAT_APK_DIR" && sha256sum old/*.apk new/*.apk) | tee "$COMPAT_LOG_DIR/apk-sha256.txt"
+          # Both builds use this job's default debug keystore. Verify signatures
+          # before claiming that install -r represents a possible Android upgrade.
+          for apk in "$COMPAT_APK_DIR"/{old,new}/{app,test}.apk; do
+            echo "--- $apk ---"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          done | tee "$COMPAT_LOG_DIR/apk-signatures.txt"
+          # Source-stamp certificates are unrelated to package replacement.
+          mapfile -t signer_digests < <(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$COMPAT_LOG_DIR/apk-signatures.txt")
+          test "${#signer_digests[@]}" -eq 4
+          test "$(printf '%s\n' "${signer_digests[@]}" | sort -u | wc -l)" -eq 1
+          echo "Upgrade APK folder: $COMPAT_APK_DIR"
+
+      - name: Test exact runtime and credential state
+        timeout-minutes: 30
+        env:
+          EXPECTED_API: ${{ matrix.api }}
+          SCREEN_LOCK: ${{ matrix.screen-lock }}
+        run: bash tools/run-android-compatibility.sh "$EXPECTED_API" "$SCREEN_LOCK"
+
+      - name: Print cell result
+        if: always()
+        env:
+          EXPECTED_API: ${{ matrix.api }}
+          SCREEN_LOCK: ${{ matrix.screen-lock }}
+          CELL_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Android $EXPECTED_API / $SCREEN_LOCK: $CELL_STATUS"
+            echo '```text'
+            for report in old-build.txt build.txt runtime.txt results-first-launch.txt results-plaintext-v20.txt results-pin-retry.txt results-old-seed.txt results-installed-upgrade.txt; do
+              if [[ -f "$COMPAT_LOG_DIR/$report" ]]; then
+                echo "--- $report ---"
+                tail -n 60 "$COMPAT_LOG_DIR/$report"
+              fi
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compatibility evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-${{ matrix.api }}-${{ matrix.screen-lock }}
+          path: ${{ runner.temp }}/android-compatibility/
+          if-no-files-found: ignore
+          retention-days: 7
