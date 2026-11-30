@@ -4,7 +4,7 @@ name: Android compatibility
 # workflow_dispatch cannot start a workflow absent from the default branch.
 on:
   push:
-    branches: [hardening/android-compatibility]
+    branches: [hardening/android-compatibility, hardening/android-session-stabilization]
     paths:
       - 'androidApp/**'
       - 'shared/**'
@@ -136,10 +136,10 @@ jobs:
           {
             echo "### Android $EXPECTED_API / $SCREEN_LOCK: $CELL_STATUS"
             echo '```text'
-            for report in old-build.txt build.txt runtime.txt results-first-launch.txt results-plaintext-v20.txt results-pin-retry.txt results-old-seed.txt results-installed-upgrade.txt; do
-              if [[ -f "$COMPAT_LOG_DIR/$report" ]]; then
-                echo "--- $report ---"
-                tail -n 60 "$COMPAT_LOG_DIR/$report"
+            for report in "$COMPAT_LOG_DIR"/{old-build.txt,build.txt,runtime.txt,results-*.txt}; do
+              if [[ -f "$report" ]]; then
+                echo "--- ${report##*/} ---"
+                tail -n 60 "$report"
               fi
             done
             echo '```'
