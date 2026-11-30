@@ -1,4 +1,18 @@
-# MeshCore Hardened (MCH) — private off-grid LoRa messaging for Android
+# MeshCore Hardened — Android security fork
+
+This fork builds on [thatSFguy’s MeshCore Android client](https://github.com/thatSFguy/meshcore-mobile-app) and its existing SQLCipher storage. The debug app installs on its own. You can open it and finish setup offline. Sending messages over LoRa requires a MeshCore companion radio.
+
+## What this fork changes
+
+- **Message history:** The app checks that Android Keystore enforces the required device-lock policy before it uses the database key. If it cannot open the vault, it preserves existing history. Upgrades verify the encrypted copy before retiring the original database or its key wrapper.
+- **Saved secrets and previews:** Concurrent saves share one identity wrapping key, so a second save cannot replace the key used by the first. Revoking storage access also clears message previews Android has retained.
+- **Radio switching:** A queued command for one radio cannot run on its replacement. Messages received before a switch retain the originating radio’s identity when they reach storage.
+
+The [Android debug build](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46382430942) at checkpoint [`941c1e8`](https://github.com/priapism38/meshcore-mobile-app/commit/941c1e875078da09aa6bfb31ce69063959aec2e0) passed first-launch and upgrade tests on API 36.1 and 37.0 emulators with a PIN. API 36.0 refused access even with a PIN. See the [compatibility results](docs/android-vault-compatibility.md) before installing.
+
+This work protects data on the phone. An independent app password and automatic locking are planned. The fork retains the upstream radio protocol and has not added forward secrecy.
+
+## Upstream project
 
 *An independent, open-source [MeshCore](https://meshcore.co.uk/) client for Android. Text people
 over LoRa radio with no cell service, no internet, no accounts and no servers — on a phone that
@@ -74,7 +88,9 @@ persistent radio link and real system notifications — no Dart runtime, twelve 
 dependencies, no third-party SDKs. AGPL-3.0, built and signed by CI from a tagged commit, so what
 you install matches what the release page advertises.
 
-## Install
+## Install the upstream release
+
+The release downloads and Obtainium settings below install the upstream app. To test this fork, use the Android debug build linked above.
 
 ### Via Obtainium (recommended for ongoing updates)
 

@@ -1,6 +1,6 @@
 # Android vault compatibility
 
-API 36.1 was the earliest tested runtime that opened the hardened vault. API 37.0 also opened it. Both required a secure screen lock. The app checked the actual Keystore authorization on the generated key. The APK installation minimum remains API 26. [Six-configuration test run](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46372874762)
+API 36.1 was the earliest tested runtime that opened the hardened vault. API 37.0 also opened it. Both required a secure screen lock. The APK installation minimum is API 26. All six emulator configurations passed at checkpoint `941c1e8`. [Session-stabilization test run](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46382430870)
 
 | Android API | First launch with PIN | Plaintext v20 upgrade with PIN | Installed upstream upgrade with PIN | Without a screen lock, all three paths | Add PIN and retry retained v20 history |
 | --- | --- | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ All six jobs passed their assertions. On 36.0 the public Keystore getter used to
 
 Use API 36.1 and 37.0 with a secure screen lock as the tested starting point for password-unlock development. Keep the runtime key-policy check. Retail handset Keystores, in-place Android OS updates, release signing and radio hardware need separate validation. These runs used synthetic histories in debug APKs and did not test user password unlocking or automatic locking.
 
-## Session-stabilization matrix requirements
+## Credential changes tested at checkpoint `941c1e8`
 
 The matrix assertions now enforce the table's outcomes directly. The independent Keystore probe must agree: API 36.1 and 37.0 with a PIN must support encrypted opening; an observed probe failure cannot redefine those cells as successful blocked cases. API 36.0 with a PIN must report unavailable policy, and every no-credential cell must report an unconfigured screen lock.
 
@@ -30,4 +30,10 @@ Additional host phases retain app data across separate instrumentation processes
 
 For the credential-transition fixture, `lock().await()` closes Room and durably denies the current app session. The test then explicitly restores only that fixture's app authorization through `FileStorageAuthorization`, verifies that this does not change database bytes or wrappers, and leaves the current in-memory owner locked. The next instrumentation process verifies the incoming durable permit before launching the Activity through the production cold-open path. This ensures PIN removal reaches and must fail the real device-lock policy rather than merely stopping at an app-session denial. No production authorization or key-policy code is changed by the fixture.
 
-These additional phases and stricter assertions require a new isolated matrix run. The linked historical run above does not establish that the new phases passed.
+| Credential change | Observed result |
+| --- | --- |
+| Add a PIN after a blocked first launch | The app resumed from its original creation marker on 36.1 and 37.0. On 36.0 it preserved the marker and continued to refuse access. |
+| Change the PIN on an existing encrypted installation | On 36.1 and 37.0 the next process reopened the original messages with the same key wrapper. |
+| Remove the PIN from that installation | On 36.1 and 37.0 the next process refused access and preserved the database files and wrappers byte for byte. |
+
+Physical Samsung handset behavior and connections to a real radio still need field testing. The [earlier compatibility run](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46372874762) records the baseline before the credential-change checks were added.
