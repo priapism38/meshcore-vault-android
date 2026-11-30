@@ -10,9 +10,11 @@ The Android changes live on [`hardening/android-upstream-0.11.7`](https://github
 
 ### How we follow MeshCore updates
 
-The [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) runs weekly and can also be started before a release. It compares [MeshCore Hardened](https://github.com/thatSFguy/meshcore-mobile-app) with the Android revision and release we last reviewed. It also checks [official MeshCore companion firmware releases](https://github.com/meshcore-dev/MeshCore/releases) for changes that might affect how the phone talks to a radio.
+GitHub runs the [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) every Monday at 14:23 UTC. To check sooner, open the workflow and choose **Run workflow** on `main`. It compares [MeshCore Hardened](https://github.com/thatSFguy/meshcore-mobile-app) with the Android revision and release we last reviewed. It tracks [official companion firmware releases](https://github.com/meshcore-dev/MeshCore/releases) and also compares official `main` with our last reviewed firmware revision. Changes to the companion protocol, phone command handlers, message handling or monitored connection interfaces can therefore flag a review before a release ships.
 
-A green check means both sources match the last reviewed versions. Open a failed run's summary to see whether an upstream changed or GitHub could not complete the comparison. We review Android fixes on a hardening branch, run the shared and Android tests, and check vault behavior on emulators before listing a tested update in the [fork changelog](FORK_CHANGELOG.md). Firmware releases prompt a compatibility review. For example, companion firmware 1.18.0 added a command line for companion radios. Support for that feature is a separate development decision.
+A green check means the comparison completed and found nothing in scope awaiting review. A red check means an update needs attention or GitHub could not complete the comparison. Open the run summary for the reason and links. Notifications follow your GitHub Actions settings.
+
+The check is read-only. A maintainer reviews flagged changes, tests any Android adaptation on a hardening branch, then updates the [reviewed revisions](tools/upstream_monitor.py). A flag persists until the comparison clears or the reviewed revision advances. Tested updates appear in the [fork changelog](FORK_CHANGELOG.md).
 
 ## Upstream project: MeshCore Hardened (MCH)
 

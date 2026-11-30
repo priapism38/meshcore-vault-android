@@ -10,6 +10,8 @@ import upstream_monitor as monitor
 
 BASE = monitor.REVIEWED_COMMIT
 HEAD = "b" * 40
+OFFICIAL_BASE = monitor.REVIEWED_OFFICIAL
+OFFICIAL_HEAD = "c" * 40
 
 
 def release(tag, published="2026-11-30T00:00:00Z", **extra):
@@ -30,8 +32,16 @@ class FixtureAPI(monitor.GitHub):
         return value
 
 
-def fixture(head=BASE, files=None, status="identical"):
+def fixture(head=BASE, files=None, status="identical", official_head=OFFICIAL_BASE,
+            official_files=None, official_status=None):
     return FixtureAPI({
+        f"/repos/{monitor.FIRMWARE}/commits/{OFFICIAL_BASE}": {"sha": OFFICIAL_BASE},
+        f"/repos/{monitor.FIRMWARE}/commits/main": {"sha": official_head},
+        f"/repos/{monitor.FIRMWARE}/compare/{OFFICIAL_BASE}...{official_head}?per_page=1": {
+            "status": official_status or ("ahead" if official_head != OFFICIAL_BASE else "identical"),
+            "base_commit": {"sha": OFFICIAL_BASE}, "merge_base_commit": {"sha": OFFICIAL_BASE},
+            "ahead_by": int(official_head != OFFICIAL_BASE), "behind_by": 0,
+            "total_commits": int(official_head != OFFICIAL_BASE), "files": official_files or []},
         f"/repos/{monitor.APP}/commits/{monitor.REVIEWED_COMMIT}": {"sha": BASE},
         f"/repos/{monitor.APP}/commits/main": {"sha": head},
         f"/repos/{monitor.APP}/compare/{BASE}...{head}?per_page=1": {
@@ -98,7 +108,7 @@ class MonitorTests(unittest.TestCase):
                 list(FixtureAPI({"/repos/a/b/releases?per_page=100&page=1": [{}] * 100}).pages("/repos/a/b/releases"))
 
     def test_main_exit_status_and_summary_distinguish_drift_from_api_error(self):
-        for api, status, text in ((fixture(), 0, "match the reviewed"),
+        for api, status, text in ((fixture(), 0, "No tracked compatibility"),
                                   (fixture(HEAD, status="ahead"), 1, "drift detected")):
             with patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"}, clear=True), \
                     patch.object(monitor, "GitHub", return_value=api), \
@@ -129,6 +139,90 @@ class MonitorTests(unittest.TestCase):
         api = fixture(HEAD, [{"filename": "::error:: @owner malicious"}], "ahead")
         api.responses[f"/repos/{monitor.APP}/commits/main"]["message"] = "::error:: @owner malicious"
         self.assertNotIn("malicious", monitor.report(monitor.observe(api)))
+
+
+    def official_comparison(self, api, head=OFFICIAL_HEAD):
+        return api.responses[f"/repos/{monitor.FIRMWARE}/compare/{OFFICIAL_BASE}...{head}?per_page=1"]
+
+    def run_main(self, api):
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"}, clear=True), \
+                patch.object(monitor, "GitHub", return_value=api), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            code = monitor.main()
+        return code, output.getvalue()
+
+    def test_official_relevant_paths_trigger_review(self):
+        for name in ("docs/companion_protocol.md", "examples/companion_radio/MyMesh.cpp",
+                     "examples/companion_radio/DataStore.h", "examples/companion_radio/NodePrefs.h",
+                     "examples/companion_radio/main.cpp", "src/helpers/BaseChatMesh.h",
+                     "src/helpers/ArduinoSerialInterface.cpp", "src/helpers/BaseSerialInterface.h",
+                     "src/helpers/MultiSerialInterface.h", "src/helpers/esp32/SerialBLEInterface.cpp",
+                     "src/helpers/nrf52/SerialBLEInterface.h", "src/helpers/rp2040/SerialBLEInterface.h",
+                     "src/helpers/wifi/SerialWifiInterface.h", "src/helpers/ethernet/SerialEthernetInterface.cpp"):
+            with self.subTest(name=name):
+                api = fixture(official_head=OFFICIAL_HEAD, official_files=[{"filename": name, "status": "modified"}])
+                code, body = self.run_main(api)
+                self.assertEqual(code, 1)
+                self.assertIn("Official compatibility paths changed:", body)
+                self.assertIn(f"{OFFICIAL_BASE}...{OFFICIAL_HEAD}", body)
+                self.assertNotIn(name, body)
+                self.assertNotIn("inspect main drift manually", body)
+
+    def test_official_unrelated_paths_pass_without_claiming_upstreams_match(self):
+        for name in ("README.md", "examples/repeater/main.cpp", "src/helpers/ui/DisplayDriver.h",
+                     "examples/companion_radio/ui-new/UITask.cpp", "examples/companion_radio/ui-orig/UITask.cpp",
+                     "examples/companion_radio/ui-tiny/UITask.h", "examples/companion_radio/AbstractUITask.h"):
+            with self.subTest(name=name):
+                code, body = self.run_main(fixture(official_head=OFFICIAL_HEAD,
+                    official_files=[{"filename": name, "status": "modified"}]))
+                self.assertEqual(code, 0)
+                self.assertIn("outside the tracked compatibility paths", body)
+                self.assertNotIn("Upstreams match", body)
+
+    def test_official_both_rename_directions_trigger(self):
+        for old, new in (("docs/companion_protocol.md", "unrelated.md"),
+                         ("unrelated.md", "src/helpers/BaseChatMesh.cpp")):
+            code, body = self.run_main(fixture(official_head=OFFICIAL_HEAD, official_files=[{
+                "filename": new, "previous_filename": old, "status": "renamed"}]))
+            self.assertEqual(code, 1)
+            self.assertIn("Official compatibility paths changed:", body)
+
+    def test_official_incomplete_or_rewritten_comparisons_fail_closed(self):
+        cases = [
+            {"files": [{"filename": "README.md", "status": "modified"}] * 300},
+            {"status": "diverged"}, {"status": "behind"},
+            {"merge_base_commit": {"sha": "d" * 40}}, {"ahead_by": 2},
+            {"files": None}, {"files": [{}]}, {"files": [{"filename": "README.md"}]},
+            {"files": [{"filename": "README.md", "status": "renamed"}]},
+            {"files": [{"filename": "README.md", "previous_filename": 4, "status": "renamed"}]},
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                api = fixture(official_head=OFFICIAL_HEAD)
+                self.official_comparison(api).update(changes)
+                code, body = self.run_main(api)
+                self.assertEqual(code, 1)
+                self.assertIn("no complete observation", body)
+        api = fixture(official_head=OFFICIAL_HEAD)
+        del self.official_comparison(api)["files"]
+        self.assertEqual(self.run_main(api)[0], 1)
+
+    def test_official_api_error_and_malicious_metadata_are_not_rendered(self):
+        attack = "::error:: @owner secret [click](https://attacker.example)"
+        api = fixture(official_head=OFFICIAL_HEAD, official_files=[{
+            "filename": "docs/companion_protocol.md", "previous_filename": attack,
+            "status": "renamed", "patch": attack}])
+        self.official_comparison(api)["html_url"] = attack
+        code, body = self.run_main(api)
+        self.assertEqual(code, 1)
+        self.assertNotIn(attack, body)
+        api.responses[f"/repos/{monitor.FIRMWARE}/commits/main"] = RuntimeError(attack)
+        code, body = self.run_main(api)
+        self.assertEqual(code, 1)
+        self.assertIn("no complete observation", body)
+        self.assertNotIn(attack, body)
+        api.responses[f"/repos/{monitor.FIRMWARE}/commits/main"] = {"sha": attack}
+        self.assertEqual(self.run_main(api)[0], 1)
 
     def test_redirects_and_non_api_paths_are_rejected(self):
         with self.assertRaises(RuntimeError):
