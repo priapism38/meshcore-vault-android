@@ -1,6 +1,8 @@
 # Android vault compatibility
 
-API 36.1 was the earliest tested runtime that opened the hardened vault. API 37.0 also opened it. Both required a secure screen lock. The APK installation minimum is API 26. All six emulator configurations passed at checkpoint `941c1e8`. [Session-stabilization test run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)
+These results describe **MeshCore Vault for Android**, the fork, rather than the upstream app's supported-device policy. See the [Android security model](android-security.md) for the storage/session controls and their limits.
+
+API 36.1 was the earliest tested runtime that opened the hardened vault. API 37.0 also opened it. Both required a secure screen lock. The APK installation minimum is API 26. All six emulator configurations passed at checkpoint [`ccd255d`](https://github.com/priapism38/meshcore-vault-android/commit/ccd255d8d2cd686e3c4cad8efaa5c94e66904c21), which includes the upstream Android 0.11.7 repeater fixes. [Compatibility matrix](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621459) · [Validated Android CI rerun (attempt 2)](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621076/attempts/2)
 
 | Android API | First launch with PIN | Plaintext v20 upgrade with PIN | Installed upstream upgrade with PIN | Without a screen lock, all three paths | Add PIN and retry retained v20 history |
 | --- | --- | --- | --- | --- | --- |
@@ -20,7 +22,7 @@ All six jobs passed their assertions. On 36.0 the public Keystore getter used to
 
 Use API 36.1 and 37.0 with a secure screen lock as the tested starting point for password-unlock development. Keep the runtime key-policy check. Retail handset Keystores, in-place Android OS updates, release signing and radio hardware need separate validation. These runs used synthetic histories in debug APKs and did not test user password unlocking or automatic locking.
 
-## Credential changes tested at checkpoint `941c1e8`
+## Credential changes tested at checkpoint `ccd255d`
 
 The matrix assertions now enforce the table's outcomes directly. The independent Keystore probe must agree: API 36.1 and 37.0 with a PIN must support encrypted opening; an observed probe failure cannot redefine those cells as successful blocked cases. API 36.0 with a PIN must report unavailable policy, and every no-credential cell must report an unconfigured screen lock.
 
@@ -36,4 +38,4 @@ For the credential-transition fixture, `lock().await()` closes Room and durably 
 | Change the PIN on an existing encrypted installation | On 36.1 and 37.0 the next process reopened the original messages with the same key wrapper. |
 | Remove the PIN from that installation | On 36.1 and 37.0 the next process refused access and preserved the database files and wrappers byte for byte. |
 
-Physical Samsung handset behavior and connections to a real radio still need field testing. The [earlier compatibility run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46372874762) records the baseline before the credential-change checks were added.
+Physical Samsung handset behavior and connections to a real radio still need field testing. The [earlier compatibility run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46372874762) records the baseline before the credential-change checks were added; the [session-stabilization run at `941c1e8`](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870) records the preceding tested checkpoint.

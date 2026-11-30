@@ -1,5 +1,7 @@
 # v1 Scope
 
+> **Historical upstream scope.** This document records thatSFguy's original v1 decisions and the later upstream parity policy. It does not set MeshCore Vault's current roadmap or authorize implementation of deferred work. See the fork [README.md](README.md) and [Android security model](docs/android-security.md) for current scope and remaining work. The dated upstream text is retained below.
+
 
 > **Scope policy update (2026-08-01).** The mainstream MeshCore Android app
 > (`com.liamcottle.meshcore.android`) is now the **floor** for this app's feature set:

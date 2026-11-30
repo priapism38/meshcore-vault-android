@@ -1,5 +1,7 @@
 # What MeshCore Hardened does
 
+> **Upstream inventory retained in MeshCore Vault.** The feature list below describes thatSFguy's MeshCore Hardened baseline. It is not a fork release checklist or a new audit of each feature. For the fork's Android changes and tested checkpoint, see [README.md](README.md), [Android security](docs/android-security.md), and [vault compatibility](docs/android-vault-compatibility.md). Independent app-password unlocking and automatic locking remain planned.
+
 The complete feature list. [`README.md`](README.md) summarises; this is the inventory.
 
 Two documents sit either side of it. [`PARITY.md`](PARITY.md) compares this surface against the

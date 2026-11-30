@@ -4,7 +4,9 @@
 
 This fork builds on [thatSFguy’s MeshCore Android client](https://github.com/thatSFguy/meshcore-mobile-app) and its existing SQLCipher storage. The debug app installs on its own. You can open it and finish setup offline. Sending messages over LoRa requires a MeshCore companion radio.
 
-This branch includes the [MeshCore Hardened Android 0.11.7 fixes](https://github.com/thatSFguy/meshcore-mobile-app/releases/tag/android-v0.11.7) for repeater sign-in and route recovery. See the [fork changelog](https://github.com/priapism38/meshcore-vault-android/blob/main/FORK_CHANGELOG.md) for tested checkpoints and the [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) for pending reviews.
+This branch includes the [MeshCore Hardened Android 0.11.7 fixes](https://github.com/thatSFguy/meshcore-mobile-app/releases/tag/android-v0.11.7) for repeater sign-in and route recovery. The validated fork checkpoint is [`ccd255d`](https://github.com/priapism38/meshcore-vault-android/commit/ccd255d8d2cd686e3c4cad8efaa5c94e66904c21). See the [fork changelog](https://github.com/priapism38/meshcore-vault-android/blob/main/FORK_CHANGELOG.md) for tested checkpoints and the [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) for pending reviews.
+
+Read the [Android security model](docs/android-security.md) for the fork's storage and session controls, limits, and remaining work. [SECURITY.md](SECURITY.md) explains vulnerability reporting; [CONTRIBUTING.md](CONTRIBUTING.md) distinguishes fork reports from upstream reports.
 
 ## What this fork changes
 
@@ -19,15 +21,17 @@ Both versions use SQLCipher and Android Keystore. The biggest difference shows u
 
 The fork also clears posted message previews when it revokes access to encrypted storage. That includes previews Android retained after an earlier app process stopped.
 
-**How we checked:** The upgrade tests used both an upstream installation with encrypted history and a plaintext v20 fixture with one message present only in the write-ahead log. On supported configurations, both fixture messages survived conversion. Removing the screen PIN blocked access and preserved the encrypted files and saved key wrapper byte for byte. [Six-configuration test run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)
+**How we checked:** The upgrade tests used both an upstream installation with encrypted history and a plaintext v20 fixture with one message present only in the write-ahead log. On supported configurations, both fixture messages survived conversion. Removing the screen PIN blocked access and preserved the encrypted files and saved key wrapper byte for byte. [Six-configuration test run at `ccd255d`](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621459)
 
-The comparison covers [upstream commit `ccc6cd0`](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0d3a48e670d66d36da4ce34130a2dcab1d/androidApp/src/main/kotlin/io/github/thatsfguy/meshcore/android/storage/MeshCoreDatabase.kt) through [this fork’s tested checkpoint](https://github.com/priapism38/meshcore-vault-android/compare/ccc6cd0...941c1e8).
+The comparison uses [upstream commit `ccc6cd0`](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0d3a48e670d66d36da4ce34130a2dcab1d/androidApp/src/main/kotlin/io/github/thatsfguy/meshcore/android/storage/MeshCoreDatabase.kt) as the storage baseline and [this fork’s tested checkpoint](https://github.com/priapism38/meshcore-vault-android/compare/ccc6cd0...ccd255d) as the endpoint. The fork also incorporates the Android 0.11.7 repeater fixes linked above; the installed-upgrade fixture still seeds from `ccc6cd0`.
 
-The [Android debug build](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430942) at checkpoint [`941c1e8`](https://github.com/priapism38/meshcore-vault-android/commit/941c1e875078da09aa6bfb31ce69063959aec2e0) passed first-launch and upgrade tests on API 36.1 and 37.0 emulators with a PIN. API 36.0 refused access even with a PIN. See the [compatibility results](docs/android-vault-compatibility.md) before installing.
+The [Android CI rerun and debug build (attempt 2)](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621076/attempts/2) and [compatibility matrix](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621459) validate checkpoint [`ccd255d`](https://github.com/priapism38/meshcore-vault-android/commit/ccd255d8d2cd686e3c4cad8efaa5c94e66904c21). First-launch and upgrade tests opened storage on API 36.1 and 37.0 emulators with a PIN. API 36.0 refused access even with a PIN. See the [compatibility results](docs/android-vault-compatibility.md) before installing. These are debug artifacts; the upstream signing certificate below does not authenticate this fork.
 
 This work protects data on the phone. An independent app password and automatic locking are planned. The fork retains the upstream radio protocol and has not added forward secrecy.
 
 ## Upstream project
+
+The sections below preserve the upstream project's description, feature history, and installation instructions. **MeshCore Hardened / MCH** means thatSFguy's upstream app; this Android fork is **MeshCore Vault**. Upstream releases, signing identity, author statements, and support or donation links belong to upstream. They do not establish a fork release, endorsement, or support policy. The fork's current build instructions and documentation links are identified below.
 
 *An independent, open-source [MeshCore](https://meshcore.co.uk/) client for Android. Text people
 over LoRa radio with no cell service, no internet, no accounts and no servers — on a phone that
@@ -55,7 +59,7 @@ the browser. See [Joining a local mesh by QR](#joining-a-local-mesh-by-qr).
 |---|---|---|
 | ![MeshCore repeater admin hub](docs/screenshots/03-repeaters.png) | ![Node detail sheet with position and hops](docs/screenshots/07-contact-sheet.png) | ![Settings screen](docs/screenshots/05-settings.png) |
 
-## Why use MeshCore Hardened?
+## Why use MeshCore Hardened? (upstream overview)
 
 **Nothing phones home. Ever.** Two outbound connections exist and you trigger both: map tiles when
 you open the Map tab, and the firmware image when you press the update button. No analytics, no
@@ -133,9 +137,9 @@ Download `MeshCoreHardened-Android-<version>-release.apk` from the
 Every release is built and signed by CI from a tagged commit; `versionName` / `versionCode` are
 derived from the git tag, so what you install matches what the release page advertises.
 
-### Verifying the signature
+### Verifying the upstream signature
 
-Every release is signed with the same key. Before installing, you can check that an APK carries it:
+Every upstream release is signed with the same key. This certificate is upstream's identity, not the fork's. Before installing an upstream APK, you can check that it carries it:
 
 - **Package:** `io.github.thatsfguy.meshcore.native`
 - **Signing certificate SHA-256:**
@@ -145,7 +149,7 @@ Check it with `apksigner verify --print-certs <apk>` (Android SDK build-tools), 
 an app such as AppVerifier. Android will also refuse to install an update signed with any other key
 over an existing install.
 
-The APK declares **Android 8.0 (API 26)** as its installation minimum. The hardened vault
+The fork APK declares **Android 8.0 (API 26)** as its installation minimum. The hardened vault
 also requires a secure screen lock and a Keystore that can verify the wrapping key's
 device-lock protection. Among the versions tested, API 36.1 and 37.0 opened the vault
 with a PIN. API 36.0 refused to open it even with a PIN. [Android compatibility results](docs/android-vault-compatibility.md)
@@ -232,6 +236,8 @@ The short version; the full inventory is **[`FEATURES.md`](FEATURES.md)**.
 
 ## Security posture
 
+This section records the inherited upstream posture and review history. For the fork's Android storage and session behavior and its validation limits, see [Android security](docs/android-security.md).
+
 The protocol spec ([`MESHCORE_PROTOCOL.md`](MESHCORE_PROTOCOL.md)) is reverse-engineered, and §12
 lists the client-side mistakes that a security review of
 **[MeshCore Open](https://github.com/zjs81/meshcore-open)** (Flutter) turned up — a review this
@@ -266,7 +272,7 @@ anyone else's. Each item is enforced here in code, not just documented:
   stored, and it is off by default.
 - Auto Backup is disabled so message history and identity never reach a cloud backup.
 
-## How it compares
+## How the upstream app compares
 
 The official MeshCore Android app is treated as the **feature floor**: its surface was inventoried
 from its own APK, and anything it does that MCH doesn't is counted as a gap unless there is a
@@ -285,14 +291,15 @@ it is not a claim that the feature cannot be built well: MeshCore Open queries a
 API for exactly this, which is a better answer than a phone-sized approximation would be. What is
 left open is listed honestly in PARITY rather than quietly dropped.
 
-## FAQ
+## Upstream FAQ
 
 **Does it need Google Play Services?** No. There is no Play Services dependency, no Firebase and
 no Google account. It runs the same on GrapheneOS, CalyxOS, LineageOS and other de-Googled ROMs.
 
-**Is it on Google Play or F-Droid?** Neither. Install the signed APK from
-[Releases](https://github.com/thatSFguy/meshcore-mobile-app/releases/latest), or use
-[Obtainium](#via-obtainium-recommended-for-ongoing-updates) to track releases automatically.
+**Is it on Google Play or F-Droid?** Neither. The signed APKs in
+[upstream Releases](https://github.com/thatSFguy/meshcore-mobile-app/releases/latest) and the
+[Obtainium configuration](#via-obtainium-recommended-for-ongoing-updates) install MeshCore Hardened.
+For MeshCore Vault, use the fork debug artifact linked at the top of this page; the upstream signature does not authenticate it.
 
 **Does it need internet or a mobile signal?** No. Messaging is entirely over your LoRa radio.
 The only two things that ever reach the internet are map tiles and firmware downloads, both
@@ -313,8 +320,7 @@ the checksum before writing.
 **Does it work with Meshtastic?** No — different protocol. See
 [above](#which-lora-radios-does-it-work-with).
 
-**Is it a fork of the official MeshCore app?** No. It is a from-scratch native Kotlin client that
-shares nothing with it but the wire protocol.
+**Is it a fork of the official MeshCore app?** Upstream MeshCore Hardened is a from-scratch native Kotlin client that shares the wire protocol with the official app. MeshCore Vault is a fork of MeshCore Hardened.
 
 **What does "Hardened" mean here?** This build's posture — a small network and dependency
 surface, keystore-sealed secrets, encrypted local storage, verified adverts. It does **not** mean
@@ -323,7 +329,9 @@ secure, and the app says so.
 
 **Is there an iOS version?** Yes — a first release, 0.1.0, sideloaded rather than from the App Store. See [iOS](#ios).
 
-## Project scope — personal app, shared in the open
+## Upstream project scope — personal app, shared in the open
+
+The policy and first-person statements in this section are upstream's. For fork reports and contributions, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 MCH is a **personal app, released in the open**. It does what I need an off-grid MeshCore client
 to do, and it is deliberately **closed to new feature requests**. The goal is the opposite of feature
@@ -334,13 +342,13 @@ welcome to:
   people. No account, no server, no telemetry.
 - **Fork it** — it's [AGPL-3.0](LICENSE). Build your own version with whatever features you want;
   that's what the licence is for.
-- **Report security issues** — see **[SECURITY.md](SECURITY.md)**. Vulnerability reports are the
+- **Report upstream security issues** — see **[upstream SECURITY.md](https://github.com/thatSFguy/meshcore-mobile-app/blob/main/SECURITY.md)**. Vulnerability reports are the
   one kind of report I actively want; please report privately rather than opening a public issue.
 - **Report bugs** in the *existing* feature set — a focused bug report is welcome.
 
 What I'm **not** taking: feature requests, "please add X" issues, or feature PRs — they'll be closed
 unmerged. Not because they're bad ideas, but because every added surface works against the security
-goal. Fork away instead. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full policy.
+goal. Fork away instead. See [upstream CONTRIBUTING.md](https://github.com/thatSFguy/meshcore-mobile-app/blob/main/CONTRIBUTING.md) for the full upstream policy.
 
 ### What you give up
 
@@ -353,10 +361,10 @@ If you want the fullest MeshCore client, theirs is the honest recommendation. Us
 trade you want is the other one — fewer features, no telemetry, no billing, two outbound
 connections you have to ask for, and secrets in the Keystore.
 
-## Build from source
+## Build this fork from source
 
 ```bash
-git clone --branch hardening/android-session-stabilization https://github.com/priapism38/meshcore-vault-android
+git clone --branch hardening/android-upstream-0.11.7 https://github.com/priapism38/meshcore-vault-android
 cd meshcore-vault-android
 echo "sdk.dir=/path/to/android/sdk" > local.properties
 ./gradlew :shared:testAndroidHostTest :androidApp:testDebugUnitTest   # tests
@@ -367,9 +375,12 @@ Use JDK 21 and Android SDK Platform 37.1 to build and run the tests.
 
 ## Project docs
 
+- **[`docs/android-security.md`](docs/android-security.md)** — the fork's Android threat model, storage and session controls, evidence, limits, and remaining work.
+- **[`docs/android-vault-compatibility.md`](docs/android-vault-compatibility.md)** — tested Android runtimes and upgrade/credential-transition results for the fork.
+- **[`SECURITY.md`](SECURITY.md)** — vulnerability reporting for the fork and upstream.
 - **[`FEATURES.md`](FEATURES.md)** — the complete feature inventory, which this README only
-  summarises.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — what shipped in each release. The GitHub release notes are
+  summarises, with inherited upstream features identified separately from fork changes.
+- **[`CHANGELOG.md`](CHANGELOG.md)** — upstream release history. Upstream GitHub release notes are
   built from it, and the app carries the same text so it is readable with no network.
 - **[`MESHCORE_PROTOCOL.md`](MESHCORE_PROTOCOL.md)** — the companion + over-the-air wire spec
   (frames, command/response/push codes, advert signatures, channel crypto, PSK derivation).
@@ -379,14 +390,14 @@ Use JDK 21 and Android SDK Platform 37.1 to build and run the tests.
 - **[`LESSONS.md`](LESSONS.md)** — a post-mortem of shipping something complete and unusable, and
   **[`REBUILD-PLAYBOOK.md`](REBUILD-PLAYBOOK.md)** — the rules that came out of it. Both are about
   rebuilding an app people already like without wrecking the part they like.
-- **[`SCOPE.md`](SCOPE.md)** — the locked v1 feature set, and what's deliberately deferred or cut.
+- **[`SCOPE.md`](SCOPE.md)** — upstream's historical v1 feature set, and what it deliberately deferred or cut.
 - **[`PARITY.md`](PARITY.md)** — surface-by-surface comparison against the mainstream MeshCore
-  Android app, which is treated as the minimum feature bar: what's done, what's outstanding,
-  what's out of scope, and where this app deliberately handles something differently.
+  Android app, historically treated as upstream's minimum feature bar: what upstream recorded as done, outstanding,
+  or out of scope, and where its handling differs.
 - **[`REUSE.md`](REUSE.md)** — the file-by-file map of what was carried over from the sibling
   [reticulum-mobile-app](https://github.com/thatSFguy/reticulum-mobile-app), which is where the
   transports, foreground service and several screens come from.
-- **[`SECURITY_REVIEW.md`](SECURITY_REVIEW.md)** — the 2026-07-31 full-surface security review:
+- **[`SECURITY_REVIEW.md`](SECURITY_REVIEW.md)** — upstream's 2026-07-31 full-surface security review:
   findings, fixes, accepted risks, and what was verified sound.
 - **[`CLAUDE.md`](CLAUDE.md)** — orientation for a fresh contributor (or agent).
 
@@ -427,6 +438,8 @@ why, is in [`IOS_DECISIONS.md`](IOS_DECISIONS.md).
 (Apache-2.0), SQLCipher (BSD-3-Clause), Bouncy Castle (MIT), AndroidX/Room/Compose (Apache-2.0).
 
 ## About the name
+
+This section explains the upstream name. The Android fork's name is **MeshCore Vault**; upstream's package namespace and signing information are retained here as provenance, not as the fork's release identity.
 
 The app is **MeshCore Hardened**; **MCH** is shorthand, used above and in conversation. The full
 name is what ships — the launcher, the releases and the app itself all say MeshCore Hardened — and

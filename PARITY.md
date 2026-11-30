@@ -1,5 +1,7 @@
 # Feature parity vs the mainstream MeshCore Android app
 
+> **Inherited upstream comparison.** This dated inventory and its feature-floor policy belong to thatSFguy's MeshCore Hardened project. They are retained as implementation history, not as a MeshCore Vault roadmap, fresh validation, or authorization to expand this fork. Current fork scope and evidence are in [README.md](README.md) and [Android security](docs/android-security.md).
+
 > **iOS:** this file measures the Android app against the mainstream client. What the iOS
 > port covers of it — and every decision taken while porting — is in
 > [`iosApp/README.md`](iosApp/README.md) and [`IOS_DECISIONS.md`](IOS_DECISIONS.md) (2026-11-17).

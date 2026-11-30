@@ -1,4 +1,18 @@
-# MeshCore Hardened (repo: meshcore-mobile-app) — project context
+# MeshCore Vault for Android — contributor and agent context
+
+## Current fork context
+
+This checkout is [priapism38/meshcore-vault-android](https://github.com/priapism38/meshcore-vault-android), an Android fork of thatSFguy's MeshCore Hardened (`meshcore-mobile-app`). The local directory may retain the upstream name. The active integration branch is `hardening/android-upstream-0.11.7`; the validated checkpoint is `ccd255d`, including upstream Android 0.11.7 repeater fixes. See [README.md](README.md), [Android security](docs/android-security.md), and [vault compatibility](docs/android-vault-compatibility.md) for current evidence and limits.
+
+- Follow applicable `AGENTS.md` and the current task's scope and owner approval boundaries. This file does not authorize committing, pushing, tagging, releasing, installing, deploying, changing services, or writing to a radio.
+- Use the contributor's configured Git identity. Do not adopt the upstream author's name/email or add attribution/session trailers automatically. Inspect `git remote -v` and the current branch instead of assuming `origin` is upstream.
+- Use JDK 21 and Android SDK Platform 37.1. Current Android checks are `./gradlew :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug`; on Windows use `gradlew.bat`. Device-dependent vault/upgrade validation is described in the compatibility document and CI workflows. A host build alone does not validate the Keystore policy.
+- Keep the fork's encrypted-storage and session gates fail-closed. Independent app-password unlocking and automatic locking remain planned. The inherited parity inventory does not authorize feature expansion.
+- Preserve upstream attribution and historical release/review records. Upstream signing certificates, release conventions, support contacts, donation links, developer-machine paths, hardware results, and iOS plans below describe upstream, not a fork identity, current local environment, or assignment. Do not follow the historical "next steps" as current tasks.
+
+## Historical upstream project context (retained)
+
+The original upstream orientation follows for architecture and implementation history. Its dated status, environment assumptions, naming, policies, and task suggestions are historical; use the fork context above for current work.
 
 A hardened, self-contained **MeshCore** client for off-grid encrypted LoRa messaging, built
 in the mold of the sibling `../reticulum-mobile-app`: no servers, no accounts, no Google Play
@@ -245,7 +259,7 @@ channels as obfuscated (AES-ECB + 2-byte MAC), not secure.
 - **The mainstream app's surface** was inventoried by pulling its APK and extracting Dart
   class names from `libapp.so` (it's Flutter). PARITY.md lists the results; re-derive with
   `adb pull` + a strings pass if more detail is needed.
-## Suggested next steps
+## Historical upstream suggested next steps
 
 1. **Confirm heard-via against live traffic.** The code is done and tested (including a
    positive control asserting a real path reaches the event), and the "route unknown"
@@ -476,7 +490,7 @@ until the frames were sampled afterwards. Capturing step by step and dumping the
 after each tap means every frame is confirmed before it ships. `docs/demo.gif` is built that
 way; scrolls do not animate, and that is the right trade.
 
-## Conventions
+## Historical upstream conventions
 
 - **Release notes come from `CHANGELOG.md`.** The release workflow extracts the `## <version>`
   section for the tag and fails the build if there isn't one, so a tag without notes cannot
@@ -487,8 +501,8 @@ way; scrolls do not animate, and that is the right trade.
 
 - KMP + Gradle. Build/test: `JAVA_HOME=/home/robw/android-tools/jdk ./gradlew
   :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug`.
-- Git identity for this repo: `thatSFguy` / `rob@woodhousellc.com`. Private repo
-  `github.com/thatSFguy/meshcore-mobile-app` (remote `origin`, branch `main`).
+- Upstream authorship: `thatSFguy`, repository `github.com/thatSFguy/meshcore-mobile-app`.
+  This is provenance; contributors must use their own Git identity and inspect this fork's remotes.
 - Never commit secrets/signing keys (see `.gitignore`).
-- End commit messages with the Co-Authored-By / Claude-Session trailer used across these
-  repos.
+- Upstream used Co-Authored-By / Claude-Session commit trailers. That historical convention
+  is not an instruction to add trailers to this fork's commits.
