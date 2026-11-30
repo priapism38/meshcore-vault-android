@@ -58,6 +58,13 @@ jobs:
           "$tools/sdkmanager" 'emulator' 'platform-tools' "$image"
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb version
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ADB_VENDOR_KEYS="$ANDROID_USER_HOME/adbkey"
+          mkdir -p "$ANDROID_USER_HOME"
+          adb kill-server
+          if [[ ! -s "$ADB_VENDOR_KEYS" ]]; then adb keygen "$ADB_VENDOR_KEYS"; fi
+          adb start-server
           export ANDROID_AVD_HOME="$RUNNER_TEMP/vault-avds"
           mkdir -p "$ANDROID_AVD_HOME"
           "$tools/avdmanager" create avd --name vault --package "$image" <<< no
