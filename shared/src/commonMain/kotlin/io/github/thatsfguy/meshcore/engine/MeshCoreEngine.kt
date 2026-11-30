@@ -123,6 +123,8 @@ data class LoginOutcome(
     val permissions: Int = 0,
     /** `PUSH_CODE_LOGIN_SUCCESS[12]`, the ACL byte, when the firmware sends it. */
     val aclPermissions: Int? = null,
+    /** A prior unresolved send could validate a different password. */
+    val credentialUnresolved: Boolean = false,
 ) {
     companion object {
         /** The node said no. Do not retry. */
@@ -130,6 +132,7 @@ data class LoginOutcome(
 
         /** Nothing came back. Worth another attempt. */
         val NoAnswer = LoginOutcome(accepted = false, isAdmin = false, answered = false)
+        val CredentialUnresolved = LoginOutcome(false, false, false, credentialUnresolved = true)
     }
 }
 
@@ -165,6 +168,8 @@ sealed class MeshEvent {
          * collapsed.
          */
         val contentKey: String? = null,
+        /** Live CLI consumers may read this reply, but persistence must omit it. */
+        val suppressHistory: Boolean = false,
     ) : MeshEvent()
 
     /**
@@ -302,6 +307,7 @@ class MeshCoreEngine(
     private val appName: String = "MeshCoreHardened",
     private val log: (String) -> Unit = {},
     private val sessionActive: () -> Boolean = { true },
+    private val loginPendingStore: LoginPendingStore = LoginPendingStore.Memory(),
 ) {
     private val _state = MutableStateFlow(EngineState.Detached)
     val state: StateFlow<EngineState> = _state.asStateFlow()
@@ -403,12 +409,35 @@ class MeshCoreEngine(
     private var handshakeJob: Job? = null
     private val commandMutex = Mutex()
 
+    private inner class RadioSecurityState(
+        val companionKey: String? = null,
+        restored: Map<String, Int>? = null,
+        restrictive: Boolean = false,
+    ) {
+        val transitions = Mutex()
+        val login = LoginExchange(
+            allowCredentials = !restrictive && restored != null,
+            restoredPending = restored ?: emptyMap(),
+        )
+        val loginDigestKey = crypto.randomBytes(32)
+    }
+
+    // A transport reconnect does not drain the mesh or the companion's queue.
+    // Retain login correlation by companion identity, including a
+    // return to a previously used radio. The bounded overflow context refuses
+    // credentials instead of evicting old debt.
+    private val radioSecurityStates = LinkedHashMap<String, RadioSecurityState>()
+    private var retainedSecurityState = RadioSecurityState(restrictive = true)
+    private val overflowSecurityState by lazy { RadioSecurityState(restrictive = true) }
+
     private inner class RadioSession(val transport: Transport, parent: Job?) {
         val lifetime = SupervisorJob(parent)
         // This signal has no children, so invalidation never waits for a
         // worker that is itself awaiting commandMutex or a radio response.
         val validity = Job(parent)
         val operation = RadioOperation(this@MeshCoreEngine, this)
+        var security = retainedSecurityState
+        var companionIdentified = false
         // Request history belongs to this radio, including late cancellation cleanup.
         val air = AirRequests(log = { line ->
             radioLock.withLock {
@@ -621,8 +650,23 @@ class MeshCoreEngine(
                     currentCoroutineContext().ensureActive()
                     logFrame("RX", incoming.frame)
                     val event = ResponseParser.parse(incoming.frame) ?: return@collect
+                    val candidate = if (event is DeviceEvent.SelfInfoReceived) {
+                        prepareRadioSecurity(event.info.publicKeyHex, operation)
+                    } else null
+                    settleLoginOutcome(event, session, operation)
                     radioLock.withLock {
                         checkRadio(operation)
+                        if (event is DeviceEvent.SelfInfoReceived) {
+                            val key = event.info.publicKeyHex
+                            val security = radioSecurityStates[key] ?: when {
+                                radioSecurityStates.size < LoginPendingStore.MAX_COMPANIONS ->
+                                    checkNotNull(candidate).also { radioSecurityStates[key] = it }
+                                else -> overflowSecurityState
+                            }
+                            retainedSecurityState = security
+                            session.security = security
+                            session.companionIdentified = true
+                        }
                         if (!_events.tryEmit(event)) log("Diagnostics event dropped (buffer full)")
                         handleEvent(event, session)
                         publishRadioSnapshot()
@@ -764,11 +808,17 @@ class MeshCoreEngine(
         frame: ByteArray,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         beforeSend: (() -> Unit)? = null,
+        beforeSendSuspending: (suspend () -> Unit)? = null,
         predicate: (DeviceEvent) -> Boolean,
     ): DeviceEvent? = withRadioOperation { commandMutex.withLock {
         currentCoroutineContext().ensureActive()
         val operation = currentCoroutineContext()[RadioOperation]!!
         val t = checkRadio(operation)?.transport ?: return@withLock null
+        // Durable login publication may block on storage. Keep it outside
+        // radioLock, and start the response timeout only once it completes.
+        beforeSendSuspending?.invoke()
+        currentCoroutineContext().ensureActive()
+        checkRadio(operation)
         coroutineScope {
             // Subscribe BEFORE sending (UNDISPATCHED) — otherwise a fast
             // response can land between send() and first() and be lost
@@ -834,6 +884,68 @@ class MeshCoreEngine(
     // ------------------------------------------------------------------
     // Event dispatch
     // ------------------------------------------------------------------
+
+    private suspend fun <T> loginJournal(block: () -> T): T = try {
+        val dispatcher = loginPendingStore.dispatcher
+        if (dispatcher == null) block() else withContext(dispatcher) { block() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        throw LoginPersistenceException(failure)
+    }
+
+    private suspend fun prepareRadioSecurity(key: String, operation: RadioOperation): RadioSecurityState {
+        val existing = radioLock.withLock {
+            checkRadio(operation)
+            radioSecurityStates[key] ?: overflowSecurityState.takeIf {
+                radioSecurityStates.size >= LoginPendingStore.MAX_COMPANIONS
+            }
+        }
+        if (existing != null) return existing
+        val restored = try { loginJournal { loginPendingStore.load(key) } }
+        catch (_: LoginPersistenceException) { null }
+        return RadioSecurityState(key, restored)
+    }
+
+    private suspend fun settleLoginOutcome(event: DeviceEvent, session: RadioSession, operation: RadioOperation) {
+        if (event !is DeviceEvent.LoginSuccess && event != DeviceEvent.LoginFail) return
+        // Prepare at receipt, before waiting for I/O. An outcome that arrived
+        // before a request was registered cannot later authorize that request.
+        val prepared = radioLock.withLock {
+            checkRadio(operation)
+            if (!session.companionIdentified) return@withLock null
+            val security = session.security
+            security.login.settlement(event, _contacts.value.keys)?.let { security to it }
+        } ?: return
+        val (security, settlement) = prepared
+        security.transitions.withLock {
+            val current = radioLock.withLock {
+                checkRadio(operation)
+                session.security === security && security.login.isCurrent(settlement)
+            }
+            if (!current) return@withLock
+            loginJournal { loginPendingStore.settled(checkNotNull(security.companionKey), settlement.keyHex) }
+            radioLock.withLock {
+                checkRadio(operation)
+                check(session.security === security)
+                security.login.settled(settlement)
+            }
+        }
+    }
+
+    private suspend fun publishLoginSend(session: RadioSession, security: RadioSecurityState, attempt: LoginExchange.Attempt) {
+        security.transitions.withLock {
+            publishRadio {
+                check(session.security === security) { "Companion identity changed" }
+                check(security.login.canStart(attempt.keyHex, attempt.credential))
+            }
+            loginJournal { loginPendingStore.sent(checkNotNull(security.companionKey), attempt.keyHex) }
+            publishRadio {
+                check(session.security === security) { "Companion identity changed" }
+                security.login.sent(attempt)
+            }
+        }
+    }
 
     private fun handleEvent(event: DeviceEvent, session: RadioSession) {
         when (event) {
@@ -958,6 +1070,8 @@ class MeshCoreEngine(
                             txtType = event.txtType,
                             text = event.text,
                         ),
+                        suppressHistory = event.txtType == Codes.TXT_TYPE_CLI_DATA &&
+                            CliExchange.shapeOf(event.text) == CliExchange.Shape.Value,
                     ),
                 )
             }
@@ -1735,19 +1849,27 @@ class MeshCoreEngine(
         repeaterPubKey: ByteArray,
         password: String,
     ): LoginOutcome = withRadioOperation {
-        val air = airRequests()
-        coroutineScope {
-            // Subscribe to the OUTCOME before the frame is sent, not after
-            // the RESP_CODE_SENT comes back. On a 0-hop link the node's
-            // answer can arrive in the same breath as the radio's
-            // acknowledgement, and _events has no replay — subscribing
-            // afterwards drops it and reports a timeout on a login that
-            // actually succeeded. Same reasoning as sendAndAwait's own
-            // UNDISPATCHED waiter.
-            val outcome = async(start = CoroutineStart.UNDISPATCHED) {
-                _events.first { it is DeviceEvent.LoginSuccess || it is DeviceEvent.LoginFail }
-            }
+        val session = publishRadio { radioSession } ?: return@withRadioOperation LoginOutcome.NoAnswer
+        val security = publishRadio { session.security.takeIf { session.companionIdentified } }
+            ?: return@withRadioOperation LoginOutcome.NoAnswer
+        security.login.mutex.withLock { sendLoginAttempt(session, security, repeaterPubKey, password) }
+    }
 
+    /** The whole retry sequence owns the login slot, not just its immediate SENT receipt. */
+    private suspend fun sendLoginAttempt(
+        session: RadioSession,
+        security: RadioSecurityState,
+        repeaterPubKey: ByteArray,
+        password: String,
+    ): LoginOutcome {
+        val keyHex = repeaterPubKey.toHex()
+        val fingerprint = crypto.hmacSha256(security.loginDigestKey, password.encodeToByteArray())
+        if (!publishRadio { session.security === security && security.login.canStart(keyHex, fingerprint) }) {
+            return LoginOutcome.CredentialUnresolved
+        }
+        val attempt = LoginExchange.Attempt(keyHex, fingerprint)
+        val air = airRequests()
+        return try {
             // Described, never quoted: the ledger only ever learns whether
             // the password was blank, which is the free ACL probe.
             val ticket = air.begin(
@@ -1759,12 +1881,15 @@ class MeshCoreEngine(
                 val sent = sendAndAwait(
                     Frames.sendLogin(repeaterPubKey, password),
                     timeoutMs = 10_000,
+                    // Register only when this frame is actually about to be
+                    // sent, after the command queue; an earlier push is not
+                    // evidence for a command still waiting in that queue.
+                    beforeSendSuspending = { publishLoginSend(session, security, attempt) },
                 ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
 
                 if (sent == null) {
-                    outcome.cancel()
                     result = AirRequests.NOT_SENT
-                    return@coroutineScope LoginOutcome.NoAnswer
+                    return LoginOutcome.NoAnswer
                 }
 
                 // The same round-trip budget as every other request. A login
@@ -1775,8 +1900,10 @@ class MeshCoreEngine(
                 val budget = BinaryRequestBudget.budget(sent.timeoutMs)
                 recordRequestSent(repeaterPubKey, sent)
                 air.sent(ticket, sent.isFlood, sent.timeoutMs, budget)
-                val ev = withTimeoutOrNull(budget) { outcome.await() }
-                outcome.cancel()
+                val ev = withTimeoutOrNull(budget) { attempt.outcome.await() }
+                if (!publishRadio { session.security === security }) {
+                    throw CancellationException("Companion identity changed")
+                }
                 when (ev) {
                     is DeviceEvent.LoginSuccess -> {
                         result = if (ev.permissions == PERMISSION_ADMIN) {
@@ -1804,6 +1931,13 @@ class MeshCoreEngine(
             } finally {
                 air.finish(ticket, result)
             }
+        } catch (_: LoginPersistenceException) {
+            LoginOutcome.CredentialUnresolved
+        } finally {
+            // A cancelled waiter does not erase an outstanding wire request.
+            // Its eventual push may drain the debt, but cannot validate a
+            // different password in the meantime.
+            radioLock.withLock { security.login.finished(attempt) }
         }
     }
 
@@ -1836,32 +1970,37 @@ class MeshCoreEngine(
         maxAttempts: Int = SendRetry.DEFAULT_MAX_ATTEMPTS,
         floodFallbackEnabled: Boolean = true,
     ): LoginOutcome = withRadioOperation {
-        val keyHex = repeaterPubKey.toHex()
-        var last = LoginOutcome.NoAnswer
-        for (attempt in 0 until maxAttempts) {
-            val hasStoredPath = contacts.value[keyHex]?.storedPath?.isNotEmpty() == true
-            val route = SendRetry.routeFor(
-                attempt = attempt,
-                maxAttempts = maxAttempts,
-                hasStoredPath = hasStoredPath,
-                floodFallbackEnabled = floodFallbackEnabled,
-                floodOnAttempt = SendRetry.LOGIN_FLOOD_ATTEMPT,
-            )
-            if (route == SendRetry.Route.ResetAndFlood) {
-                resetPathOrFalse(repeaterPubKey)
+        val session = publishRadio { radioSession } ?: return@withRadioOperation LoginOutcome.NoAnswer
+        val security = publishRadio { session.security.takeIf { session.companionIdentified } }
+            ?: return@withRadioOperation LoginOutcome.NoAnswer
+        security.login.mutex.withLock {
+            val keyHex = repeaterPubKey.toHex()
+            var last = LoginOutcome.NoAnswer
+            for (attempt in 0 until maxAttempts) {
+                val hasStoredPath = contacts.value[keyHex]?.storedPath?.isNotEmpty() == true
+                val route = SendRetry.routeFor(
+                    attempt = attempt,
+                    maxAttempts = maxAttempts,
+                    hasStoredPath = hasStoredPath,
+                    floodFallbackEnabled = floodFallbackEnabled,
+                    floodOnAttempt = SendRetry.LOGIN_FLOOD_ATTEMPT,
+                )
+                if (route == SendRetry.Route.ResetAndFlood) {
+                    resetPathOrFalse(repeaterPubKey)
+                }
+                log(
+                    "[Login] ${AirRequests.nodeLabel(repeaterPubKey)} attempt ${attempt + 1}/$maxAttempts · " +
+                        when {
+                            route == SendRetry.Route.ResetAndFlood -> "path reset first, so it floods"
+                            hasStoredPath -> "over the stored path"
+                            else -> "no stored path, so it floods"
+                        },
+                )
+                last = sendLoginAttempt(session, security, repeaterPubKey, password)
+                if (last.accepted || last.answered || last.credentialUnresolved) return@withLock last
             }
-            log(
-                "[Login] ${AirRequests.nodeLabel(repeaterPubKey)} attempt ${attempt + 1}/$maxAttempts · " +
-                    when {
-                        route == SendRetry.Route.ResetAndFlood -> "path reset first, so it floods"
-                        hasStoredPath -> "over the stored path"
-                        else -> "no stored path, so it floods"
-                    },
-            )
-            last = sendLogin(repeaterPubKey, password)
-            if (last.accepted || last.answered) return@withRadioOperation last
+            last
         }
-        return@withRadioOperation last
     }
 
     /**

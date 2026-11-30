@@ -38,6 +38,11 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -105,7 +110,7 @@ class MeshCoreEngineTest {
         assertFalse(pending.isCompleted, "A confirmed the send but never answered the login")
 
         val next = FakeRadio()
-        next.responder = standardResponder(next)
+        next.responder = standardResponder(next, ByteArray(32) { 0x22 })
         engine.attach(next)
         next.connect()
         engine.awaitReady()
@@ -517,9 +522,9 @@ class MeshCoreEngineTest {
     private val psk = ChannelCrypto.PUBLIC_CHANNEL_PSK
 
     /** Standard firmware behavior for the handshake + initial syncs. */
-    private fun standardResponder(radio: FakeRadio): (ByteArray) -> List<ByteArray> = { frame ->
+    private fun standardResponder(radio: FakeRadio, ownKey: ByteArray = selfKey): (ByteArray) -> List<ByteArray> = { frame ->
         when (frame[0].toInt() and 0xFF) {
-            Codes.CMD_APP_START -> listOf(selfInfoFrame(selfKey))
+            Codes.CMD_APP_START -> listOf(selfInfoFrame(ownKey))
             Codes.CMD_DEVICE_QUERY -> listOf(deviceInfoFrame())
             Codes.CMD_GET_DEVICE_TIME -> listOf(currTimeFrame(now))
             Codes.CMD_GET_CHANNEL -> {
@@ -632,11 +637,11 @@ class MeshCoreEngineTest {
         return w.toBytes()
     }
 
-    private fun loginSuccessPush(isAdmin: Boolean = true): ByteArray {
+    private fun loginSuccessPush(isAdmin: Boolean = true, key: ByteArray = peerKey): ByteArray {
         val w = BufferWriter()
         w.writeByte(Codes.PUSH_CODE_LOGIN_SUCCESS)
         w.writeByte(if (isAdmin) 1 else 0)
-        w.writeBytes(peerKey.copyOfRange(0, 6))
+        w.writeBytes(key.copyOfRange(0, 6))
         w.writeUInt32LE(now)
         return w.toBytes()
     }
@@ -953,6 +958,457 @@ class MeshCoreEngineTest {
         val outcome = engine.sendLogin(peerKey, "secret")
         assertTrue(outcome.accepted)
         assertTrue(outcome.answered)
+    }
+
+    @Test
+    fun completeLoginExchangesAreSerializedAndSuccessMustNameTheNode() = runTest {
+        val other = ByteArray(32) { 0x55 }
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio) { listOf(loginSentFrame()) }
+        val engine = readyEngine(radio)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val a = async { engine.sendLogin(peerKey, "first secret") }
+        val b = async { engine.sendLogin(other, "second secret") }
+        runCurrent()
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN), "B must wait for A's final outcome")
+        radio.push(loginSuccessPush(key = other))
+        runCurrent()
+        assertFalse(a.isCompleted, "an unrelated success cannot authorize A")
+        radio.push(loginSuccessPush())
+        runCurrent()
+        assertTrue(a.await().accepted)
+        assertEquals(2, radio.countOf(Codes.CMD_SEND_LOGIN))
+        assertFalse(b.isCompleted, "A's answer cannot authorize B")
+        radio.push(loginSuccessPush(key = other))
+        assertTrue(b.await().accepted)
+    }
+
+    @Test
+    fun cancelledLoginCannotValidateAReplacementPasswordUntilItsOutcomeDrains() = runTest {
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio) { listOf(loginSentFrame()) }
+        val engine = readyEngine(radio)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val old = async { engine.sendLogin(peerKey, "old secret") }
+        runCurrent()
+        old.cancelAndJoin()
+        val blocked = engine.sendLogin(peerKey, "replacement secret")
+        assertTrue(blocked.credentialUnresolved)
+        assertFalse(blocked.accepted)
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN))
+
+        radio.push(loginSuccessPush())
+        runCurrent() // The old send's outcome settles its credential binding.
+        val fresh = async { engine.sendLogin(peerKey, "replacement secret") }
+        runCurrent()
+        assertFalse(fresh.isCompleted, "the old success predates this transmission")
+        assertEquals(2, radio.countOf(Codes.CMD_SEND_LOGIN))
+        radio.push(loginFailPush())
+        assertEquals(LoginOutcome.Rejected, fresh.await())
+    }
+
+    @Test
+    fun aRetrySuccessDoesNotEraseOtherUnresolvedTransmissions() = runTest {
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio) { listOf(loginSentFrame()) }
+        val engine = readyEngine(radio)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val first = async { engine.sendLogin(peerKey, "same secret") }
+        runCurrent()
+        advanceTimeBy(BinaryRequestBudget.MIN_BUDGET_MS + 1)
+        runCurrent()
+        assertEquals(LoginOutcome.NoAnswer, first.await())
+        val retry = async { engine.sendLogin(peerKey, "same secret") }
+        runCurrent()
+        radio.push(loginSuccessPush())
+        assertTrue(retry.await().accepted, "an answer to either same-credential send is valid")
+        assertTrue(engine.sendLogin(peerKey, "different secret").credentialUnresolved,
+            "one of two transmissions is still unanswered")
+        radio.push(loginSuccessPush())
+        runCurrent()
+        val fresh = async { engine.sendLogin(peerKey, "different secret") }
+        runCurrent()
+        radio.push(loginFailPush())
+        assertEquals(LoginOutcome.Rejected, fresh.await())
+    }
+
+    @Test
+    fun anIdentifierFreeFailureCannotBeAssignedAcrossUnresolvedNodes() = runTest {
+        val other = ByteArray(32) { 0x55 }
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio) { listOf(loginSentFrame()) }
+        val engine = readyEngine(radio)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val a = async { engine.sendLogin(peerKey, "first secret") }
+        runCurrent()
+        a.cancelAndJoin()
+        val b = async { engine.sendLogin(other, "second secret") }
+        runCurrent()
+        radio.push(loginFailPush())
+        runCurrent()
+        assertFalse(b.isCompleted, "the refusal could belong to cancelled A")
+        radio.push(loginSuccessPush(key = other))
+        assertTrue(b.await().accepted)
+    }
+
+    @Test
+    fun secretCliValuesStayLiveButNeverBecomeHistoryEvenWhenLate() = runTest {
+        val radio = cliRadio { command, _ -> when (command) {
+            "get guest.password" -> listOf("> hunter2")
+            "get freq" -> listOf("> delayed secret", "> 910.525")
+            "start ota" -> listOf("OK - mac: C4:DE:E2:9A:87:E1")
+            else -> emptyList()
+        } }
+        val engine = readyEngine(radio)
+        val received = ArrayList<MeshEvent.DirectMessageReceived>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.meshEvents.collect { if (it is MeshEvent.DirectMessageReceived) received += it }
+        }
+        assertEquals("> hunter2", engine.sendCliAndAwaitReply(peerKey, "get guest.password"))
+        engine.sendCliAndAwaitReply(peerKey, "get freq")
+        assertEquals("OK - mac: C4:DE:E2:9A:87:E1", engine.sendCliAndAwaitReply(peerKey, "start ota"))
+        runCurrent()
+        assertTrue(received.filter { it.text.startsWith(">") }.all { it.suppressHistory })
+        assertFalse(received.single { it.text.startsWith("OK - mac:") }.suppressHistory)
+        collector.cancel()
+
+        val next = cliRadio { _, _ -> listOf("> 910.525") }
+        val nextBase = next.responder
+        next.responder = { frame ->
+            if ((frame[0].toInt() and 0xff) == Codes.CMD_APP_START) listOf(selfInfoFrame(ByteArray(32) { 0x22 }))
+            else nextBase(frame)
+        }
+        engine.attach(next)
+        next.connect()
+        engine.awaitReady()
+        val live = async(start = CoroutineStart.UNDISPATCHED) {
+            engine.meshEvents.first { it is MeshEvent.DirectMessageReceived } as MeshEvent.DirectMessageReceived
+        }
+        assertEquals("> 910.525", engine.sendCliAndAwaitReply(peerKey, "get freq"))
+        assertTrue(live.await().suppressHistory, "CLI values are never durable, including for a different companion")
+    }
+
+    @Test
+    fun sameCompanionReconnectRetainsUnresolvedCredentialsAndIgnoresUnidentifiedOutcomes() = runTest {
+        val first = FakeRadio()
+        first.responder = loginResponder(first) { listOf(loginSentFrame()) }
+        val engine = readyEngine(first)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val old = async { runCatching { engine.sendLogin(peerKey, "old password") } }
+        runCurrent()
+        engine.detach()
+        runCurrent()
+        assertIs<CancellationException>(old.await().exceptionOrNull())
+
+        val reconnected = FakeRadio()
+        reconnected.responder = loginResponder(reconnected) { listOf(loginSentFrame()) }
+        reconnected.beforeSend = { frame ->
+            if ((frame[0].toInt() and 0xff) == Codes.CMD_APP_START) {
+                // A queued outcome before SELF_INFO cannot settle the old
+                // companion's debt: this attachment is still unidentified.
+                reconnected.push(loginSuccessPush())
+            }
+        }
+        engine.attach(reconnected)
+        reconnected.connect()
+        engine.awaitReady()
+        advanceTimeBy(6_001)
+        runCurrent()
+        assertTrue(engine.sendLogin(peerKey, "changed password").credentialUnresolved)
+        assertEquals(0, reconnected.countOf(Codes.CMD_SEND_LOGIN))
+        reconnected.push(loginSuccessPush())
+        runCurrent()
+        val changed = async { engine.sendLogin(peerKey, "changed password") }
+        runCurrent()
+        assertFalse(changed.isCompleted, "the delayed old success cannot validate the new password")
+        reconnected.push(loginFailPush())
+        assertEquals(LoginOutcome.Rejected, changed.await())
+    }
+
+    @Test
+    fun sameCompanionReconnectKeepsLateSensitiveCliValuesOutOfHistory() = runTest {
+        val first = cliRadio { _, _ -> listOf("> hunter2") }
+        val engine = readyEngine(first)
+        assertEquals("> hunter2", engine.sendCliAndAwaitReply(peerKey, "get guest.password"))
+        engine.detach()
+        val reconnected = cliRadio { _, _ -> emptyList() }
+        val received = ArrayList<MeshEvent.DirectMessageReceived>()
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.meshEvents.collect { if (it is MeshEvent.DirectMessageReceived) received += it }
+        }
+        reconnected.beforeSend = { frame ->
+            if ((frame[0].toInt() and 0xff) == Codes.CMD_APP_START) reconnected.push(cliReplyFrame("> early old secret"))
+        }
+        engine.attach(reconnected)
+        reconnected.connect()
+        engine.awaitReady()
+        reconnected.push(cliReplyFrame("> late old secret"))
+        runCurrent()
+        assertTrue(received.any { it.text == "> early old secret" && it.suppressHistory })
+        assertTrue(received.any { it.text == "> late old secret" && it.suppressHistory })
+    }
+
+    @Test
+    fun aFreshProcessOmitsQueuedCliValuesWithoutSensitiveRequestContext() = runTest {
+        val radio = cliRadio { _, _ -> emptyList() }
+        val engine = readyEngine(radio)
+        val received = ArrayList<MeshEvent.DirectMessageReceived>()
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.meshEvents.collect { if (it is MeshEvent.DirectMessageReceived) received += it }
+        }
+        listOf("> password from an earlier process", "OK - mac: C4:DE:E2:9A:87:E1",
+            "v1.16.0 (Build: 01-Nov-2026)", "Error: denied").forEach { radio.push(cliReplyFrame(it)) }
+        runCurrent()
+        assertTrue(received.single { it.text.startsWith(">") }.suppressHistory)
+        assertTrue(received.filterNot { it.text.startsWith(">") }.none { it.suppressHistory })
+    }
+
+    @Test
+    fun confirmedDifferentCompanionHasIndependentLoginStateAndReturningKeepsOldDebt() = runTest {
+        val first = FakeRadio()
+        first.responder = loginResponder(first) { listOf(loginSentFrame()) }
+        val engine = readyEngine(first)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val old = async { runCatching { engine.sendLogin(peerKey, "first companion password") } }
+        runCurrent()
+        val other = FakeRadio()
+        other.responder = standardResponder(other, ByteArray(32) { 0x22 })
+        engine.attach(other)
+        other.connect()
+        engine.awaitReady()
+        assertIs<CancellationException>(old.await().exceptionOrNull())
+        assertTrue(engine.sendLogin(peerKey, "different companion password").accepted)
+
+        val returned = FakeRadio()
+        returned.responder = standardResponder(returned)
+        engine.attach(returned)
+        returned.connect()
+        engine.awaitReady()
+        assertTrue(engine.sendLogin(peerKey, "different companion password").credentialUnresolved,
+            "switching away and back must not evict the first companion's unresolved login")
+        assertEquals(0, returned.countOf(Codes.CMD_SEND_LOGIN))
+    }
+
+    @Test
+    fun recreatedEngineCannotAcceptANewCredentialFromAPreviousEnginesLoginResponse() = runTest {
+        val journal = LoginPendingStore.Memory()
+        val first = FakeRadio()
+        first.responder = loginResponder(first) { listOf(loginSentFrame()) }
+        first.beforeSend = { frame ->
+            if ((frame[0].toInt() and 0xff) == Codes.CMD_SEND_LOGIN) {
+                assertEquals(first.countOf(Codes.CMD_SEND_LOGIN), journal.load(selfKey.toHex())[peerKey.toHex()],
+                    "every send must have its durable denial before transport transmission")
+            }
+        }
+        val original = readyEngine(first, journal)
+        assertEquals(LoginOutcome.NoAnswer,
+            original.sendLoginWithRetry(peerKey, "password before service restart", maxAttempts = 2))
+        assertEquals(2, journal.load(selfKey.toHex())[peerKey.toHex()])
+        original.detach()
+
+        val reconnected = FakeRadio()
+        reconnected.responder = loginResponder(reconnected) { listOf(loginSentFrame()) }
+        val recreated = readyEngine(reconnected, journal)
+        advanceTimeBy(6_001)
+        runCurrent()
+        assertTrue(recreated.sendLogin(peerKey, "changed password").credentialUnresolved)
+        assertTrue(recreated.sendLogin(peerKey, "password before service restart").credentialUnresolved,
+            "a restored denial deliberately cannot claim to recognize any password")
+        assertEquals(0, reconnected.countOf(Codes.CMD_SEND_LOGIN))
+        reconnected.push(loginSuccessPush())
+        runCurrent()
+        assertEquals(1, journal.load(selfKey.toHex())[peerKey.toHex()])
+        assertTrue(recreated.sendLogin(peerKey, "changed password").credentialUnresolved,
+            "one delayed success cannot erase the other outstanding send")
+        reconnected.push(loginFailPush())
+        runCurrent()
+        assertTrue(journal.load(selfKey.toHex()).isEmpty())
+        val fresh = async { recreated.sendLogin(peerKey, "changed password") }
+        runCurrent()
+        assertFalse(fresh.isCompleted, "old outcomes must not authorize this new transmission")
+        reconnected.push(loginFailPush())
+        assertEquals(LoginOutcome.Rejected, fresh.await())
+    }
+
+    @Test
+    fun aLoginIsNotTransmittedWhenItsPendingDenialCannotBePublished() = runTest {
+        val unavailable = object : LoginPendingStore {
+            override fun load(companionKey: String): Map<String, Int> = emptyMap()
+            override fun sent(companionKey: String, nodeKey: String) { error("disk full") }
+            override fun settled(companionKey: String, nodeKey: String) { error("disk full") }
+        }
+        val radio = FakeRadio()
+        radio.responder = standardResponder(radio)
+        val engine = readyEngine(radio, unavailable)
+        assertTrue(engine.sendLogin(peerKey, "must not reach the radio").credentialUnresolved)
+        assertEquals(0, radio.countOf(Codes.CMD_SEND_LOGIN))
+    }
+
+    @Test
+    fun theSixteenthCompanionRetainsItsDebtAndTheSeventeenthFailsClosedAcrossRecreation() = runTest {
+        val journal = LoginPendingStore.Memory()
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now }, loginPendingStore = journal)
+        repeat(LoginPendingStore.MAX_COMPANIONS) { index ->
+            val ownKey = ByteArray(32) { (index + 1).toByte() }
+            val radio = FakeRadio()
+            val base = standardResponder(radio, ownKey)
+            radio.responder = { frame ->
+                if ((frame[0].toInt() and 0xff) == Codes.CMD_SEND_LOGIN) listOf(loginSentFrame()) else base(frame)
+            }
+            engine.attach(radio)
+            radio.connect()
+            engine.awaitReady()
+            advanceTimeBy(6_001)
+            runCurrent()
+            val login = async { runCatching { engine.sendLogin(peerKey, "unresolved $index") } }
+            runCurrent()
+            assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN))
+            login.cancelAndJoin()
+        }
+        val overflow = FakeRadio()
+        overflow.responder = standardResponder(overflow, ByteArray(32) { 0x7f })
+        engine.attach(overflow)
+        overflow.connect()
+        engine.awaitReady()
+        assertTrue(engine.sendLogin(peerKey, "overflow credential").credentialUnresolved)
+        assertEquals(0, overflow.countOf(Codes.CMD_SEND_LOGIN))
+        engine.detach()
+
+        val restartedRadio = FakeRadio()
+        restartedRadio.responder = standardResponder(restartedRadio, ByteArray(32) { 0x7f })
+        val recreated = readyEngine(restartedRadio, journal)
+        assertTrue(recreated.sendLogin(peerKey, "overflow after recreation").credentialUnresolved)
+        assertEquals(0, restartedRadio.countOf(Codes.CMD_SEND_LOGIN),
+            "recreating the engine cannot bypass the durable identity cap")
+        assertEquals(1, journal.load(ByteArray(32) { 16 }.toHex())[peerKey.toHex()],
+            "the sixteenth companion's denial was preserved")
+    }
+
+    @Test
+    fun blockedJournalLoadingDoesNotHoldTheRadioLockOrPreventDetach() = runTest {
+        val journal = BlockingLoginJournal().apply { block("load") }
+        val radio = FakeRadio().apply { responder = standardResponder(this) }
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now }, loginPendingStore = journal)
+        try {
+            engine.attach(radio)
+            radio.connect()
+            runCurrent()
+            journal.awaitEntered()
+            var mainWorkRan = false
+            launch { mainWorkRan = true }
+            runCurrent()
+            assertTrue(mainWorkRan)
+            engine.detach()
+            assertFalse(journal.timedOut.get(), "detach must not wait for the blocked journal")
+            assertNull(engine.selfInfo.value, "the unidentified old radio cannot publish after detach")
+        } finally { journal.release() }
+    }
+
+    @Test
+    fun blockedSentPublicationAllowsDetachAndCannotTransmitAfterItUnblocks() = runTest {
+        val journal = BlockingLoginJournal()
+        val radio = FakeRadio().apply { responder = standardResponder(this) }
+        val engine = readyEngine(radio, journal)
+        advanceTimeBy(6_001)
+        runCurrent()
+        journal.block("sent")
+        val login = async { runCatching { engine.sendLogin(peerKey, "must stay off the wire") } }
+        try {
+            runCurrent()
+            journal.awaitEntered()
+            assertEquals(0, radio.countOf(Codes.CMD_SEND_LOGIN), "durable denial precedes transmission")
+            var mainWorkRan = false
+            launch { mainWorkRan = true }
+            runCurrent()
+            assertTrue(mainWorkRan)
+            engine.detach()
+            assertFalse(journal.timedOut.get())
+        } finally { journal.release() }
+        assertIs<CancellationException>(login.await().exceptionOrNull())
+        assertEquals(0, radio.countOf(Codes.CMD_SEND_LOGIN), "a stale publication cannot revive the send")
+    }
+
+    @Test
+    fun blockedSettlementCannotAuthorizeEarlyOrHoldDetachBehindDiskIo() = runTest {
+        val journal = BlockingLoginJournal()
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio) { listOf(loginSentFrame()) }
+        val engine = readyEngine(radio, journal)
+        advanceTimeBy(6_001)
+        runCurrent()
+        val login = async { runCatching { engine.sendLogin(peerKey, "not yet accepted") } }
+        runCurrent()
+        journal.block("settled")
+        try {
+            radio.push(loginSuccessPush())
+            runCurrent()
+            journal.awaitEntered()
+            assertFalse(login.isCompleted, "authorization waits for durable settlement")
+            var mainWorkRan = false
+            launch { mainWorkRan = true }
+            runCurrent()
+            assertTrue(mainWorkRan)
+            engine.detach()
+            assertFalse(journal.timedOut.get())
+        } finally { journal.release() }
+        assertIs<CancellationException>(login.await().exceptionOrNull())
+    }
+
+    @Test
+    fun failedDurableSettlementCannotPublishAcceptanceOrReleaseCredentialDebt() = runTest {
+        val memory = LoginPendingStore.Memory()
+        val journal = object : LoginPendingStore {
+            override fun load(companionKey: String) = memory.load(companionKey)
+            override fun sent(companionKey: String, nodeKey: String) = memory.sent(companionKey, nodeKey)
+            override fun settled(companionKey: String, nodeKey: String) { error("synthetic settlement failure") }
+        }
+        val radio = FakeRadio().apply { responder = standardResponder(this) }
+        val engine = readyEngine(radio, journal)
+        assertEquals(LoginOutcome.NoAnswer, engine.sendLogin(peerKey, "not durably settled"))
+        assertEquals(mapOf(peerKey.toHex() to 1), memory.load(selfKey.toHex()))
+        assertTrue(engine.sendLogin(peerKey, "different password").credentialUnresolved)
+    }
+
+    private class BlockingLoginJournal : LoginPendingStore {
+        private val memory = LoginPendingStore.Memory()
+        override var dispatcher: CoroutineDispatcher? = null
+        private var operation: String? = null
+        private val entered = CountDownLatch(1)
+        private val proceed = CountDownLatch(1)
+        val timedOut = AtomicBoolean(false)
+        fun block(name: String) { operation = name; dispatcher = Dispatchers.Default }
+        fun release() { proceed.countDown() }
+        fun awaitEntered() {
+            // Synchronize only the test harness with the real worker thread;
+            // do not let virtual reply timeouts advance while observing it.
+            check(entered.await(5, TimeUnit.SECONDS)) { "journal was never entered" }
+        }
+        private fun waitFor(name: String) {
+            if (name != operation) return
+            entered.countDown()
+            if (!proceed.await(5, TimeUnit.SECONDS)) {
+                timedOut.set(true)
+                error("synthetic blocked journal timed out")
+            }
+        }
+        override fun load(companionKey: String): Map<String, Int> {
+            waitFor("load")
+            return memory.load(companionKey)
+        }
+        override fun sent(companionKey: String, nodeKey: String) {
+            waitFor("sent")
+            memory.sent(companionKey, nodeKey)
+        }
+        override fun settled(companionKey: String, nodeKey: String) {
+            waitFor("settled")
+            memory.settled(companionKey, nodeKey)
+        }
     }
 
     /**
@@ -2337,8 +2793,11 @@ class MeshCoreEngineTest {
         }
     }
 
-    private suspend fun TestScope.readyEngine(radio: FakeRadio): MeshCoreEngine {
-        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+    private suspend fun TestScope.readyEngine(
+        radio: FakeRadio,
+        journal: LoginPendingStore = LoginPendingStore.Memory(),
+    ): MeshCoreEngine {
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now }, loginPendingStore = journal)
         engine.attach(radio)
         radio.connect()
         engine.awaitReady()

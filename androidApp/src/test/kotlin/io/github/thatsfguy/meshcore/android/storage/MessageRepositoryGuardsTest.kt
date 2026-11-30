@@ -55,6 +55,22 @@ import kotlin.test.assertTrue
 class MessageRepositoryGuardsTest {
 
     @Test
+    fun valueOnlyCliRepliesAreOmittedWithoutAnyPriorRequestContext() = runTest {
+        val repository = repo(backgroundScope)
+        repository.selfKey = selfHex
+        val engine = MeshCoreEngine(backgroundScope, AndroidCryptoProvider(), { 1_700_000_000L })
+        val secret = MeshEvent.DirectMessageReceived(
+            senderPrefixHex = peer.copyOfRange(0, 6).joinToString("") { "%02x".format(it) },
+            senderKeyHex = null, text = "> hunter2", timestamp = 1_700_000_100L,
+            txtType = Codes.TXT_TYPE_CLI_DATA, snr = null,
+        )
+        repository.handle(engine, secret)
+        assertEquals(0, db.messages().countAll(selfHex))
+        repository.handle(engine, secret.copy(text = "OK - mac: C4:DE:E2:9A:87:E1", suppressHistory = false))
+        assertEquals(1, db.messages().countAll(selfHex))
+    }
+
+    @Test
     fun bufferedMessagesStayWithTheirOriginAfterTheRadioChanges() = runTest {
         val repository = repo(backgroundScope)
         val engine = MeshCoreEngine(backgroundScope, AndroidCryptoProvider(), { 1_700_000_000L })

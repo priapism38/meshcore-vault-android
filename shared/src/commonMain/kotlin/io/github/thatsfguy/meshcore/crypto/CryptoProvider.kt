@@ -98,6 +98,7 @@ fun pbkdf2HmacSha256(
     salt: ByteArray,
     iterations: Int,
     keyLength: Int,
+    checkCancelled: () -> Unit = {},
 ): ByteArray {
     // RFC 8018 permits an empty password; JCE's SecretKeySpec does not,
     // and would surface it as an opaque "Empty key" from deep inside
@@ -106,6 +107,7 @@ fun pbkdf2HmacSha256(
     require(password.isNotEmpty()) { "password must not be empty" }
     require(iterations > 0) { "iterations must be positive" }
     require(keyLength > 0) { "keyLength must be positive" }
+    checkCancelled()
     val out = ByteArray(keyLength)
     var offset = 0
     var block = 1
@@ -118,6 +120,10 @@ fun pbkdf2HmacSha256(
         var u = crypto.hmacSha256(password, salt + blockIndex)
         val t = u.copyOf()
         for (i in 2..iterations) {
+            // The synchronous codec also serves non-coroutine callers. A
+            // coroutine caller supplies ensureActive here so cancellation
+            // never has to wait for the whole password derivation.
+            if (i % 256 == 0) checkCancelled()
             u = crypto.hmacSha256(password, u)
             for (j in t.indices) t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
         }
@@ -126,5 +132,6 @@ fun pbkdf2HmacSha256(
         offset += take
         block++
     }
+    checkCancelled()
     return out
 }

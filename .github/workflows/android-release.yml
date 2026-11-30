@@ -26,9 +26,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # release upload
+      contents: read
+    outputs:
+      version_name: ${{ steps.version.outputs.name }}
+      apk_name: ${{ steps.artifacts.outputs.apk_name }}
+      aab_name: ${{ steps.artifacts.outputs.aab_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up JDK 21
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
@@ -44,22 +51,58 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0"
           test -f "$ANDROID_HOME/platforms/android-37.1/android.jar"
 
-      - name: Derive version from tag
+      - name: Verify release tag and derive version
+        id: version
         # Tag is the source of truth; build.gradle.kts reads the -P
         # properties (and can also read the tag itself for from-source
         # builds). versionCode = MA*10000 + MI*100 + PA.
         run: |
-          set -e
-          TAG="${GITHUB_REF_NAME#android-v}"
-          IFS='.' read -r MA MI PA <<< "$TAG"
-          if ! [[ "$MA" =~ ^[0-9]+$ && "$MI" =~ ^[0-9]+$ && "$PA" =~ ^[0-9]+$ ]]; then
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::Android releases must run from an existing tag, not a branch."
+            exit 1
+          fi
+          if ! [[ "$GITHUB_REF_NAME" =~ ^android-v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match android-vMAJOR.MINOR.PATCH"
             exit 1
           fi
-          CODE=$((MA*10000 + MI*100 + PA))
+          if ! git show-ref --verify --quiet "refs/tags/$GITHUB_REF_NAME"; then
+            echo "::error::Tag $GITHUB_REF_NAME is not present in this checkout."
+            exit 1
+          fi
+          TAG_COMMIT=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")
+          CHECKED_OUT_COMMIT=$(git rev-parse HEAD)
+          if [ "$TAG_COMMIT" != "$CHECKED_OUT_COMMIT" ]; then
+            echo "::error::Checked-out commit does not match tag $GITHUB_REF_NAME."
+            exit 1
+          fi
+          MA="${BASH_REMATCH[1]}"
+          MI="${BASH_REMATCH[2]}"
+          PA="${BASH_REMATCH[3]}"
+          TAG="$MA.$MI.$PA"
+          if (( ${#MA} > 6 || ${#MI} > 2 || ${#PA} > 2 )); then
+            echo "::error::version components exceed the Android versionCode scheme"
+            exit 1
+          fi
+          MA_NUM=$((10#$MA))
+          MI_NUM=$((10#$MI))
+          PA_NUM=$((10#$PA))
+          if (( MA_NUM > 210000 || MI_NUM > 99 || PA_NUM > 99 )); then
+            echo "::error::version components exceed the Android versionCode scheme"
+            exit 1
+          fi
+          CODE=$((MA_NUM*10000 + MI_NUM*100 + PA_NUM))
           echo "VERSION_NAME=$TAG"  >> "$GITHUB_ENV"
           echo "VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
           echo "Building $TAG (versionCode=$CODE)"
+
+      - name: Verify shared and Android code
+        run: |
+          ./gradlew \
+            :shared:testAndroidHostTest \
+            :androidApp:testDebugUnitTest \
+            :androidApp:lintDebug
 
       - name: Decode keystore
         env:
@@ -83,24 +126,59 @@ jobs:
             -PversionCode="$VERSION_CODE"
 
       - name: Rename artifacts with version suffix
+        id: artifacts
         # AGP emits `androidApp-release.{apk,aab}` regardless of version;
         # self-identifying names keep a tester's Downloads folder sane.
         run: |
           set -e
           APK_DIR="androidApp/build/outputs/apk/release"
           AAB_DIR="androidApp/build/outputs/bundle/release"
-          NEW_APK="MeshCoreHardened-Android-${VERSION_NAME}-release.apk"
-          NEW_AAB="MeshCoreHardened-Android-${VERSION_NAME}-release.aab"
+          NEW_APK="MeshCoreVault-Android-${VERSION_NAME}-release.apk"
+          NEW_AAB="MeshCoreVault-Android-${VERSION_NAME}-release.aab"
           mv "$APK_DIR/androidApp-release.apk" "$APK_DIR/$NEW_APK"
           mv "$AAB_DIR/androidApp-release.aab" "$AAB_DIR/$NEW_AAB"
           echo "APK_NAME=$NEW_APK" >> "$GITHUB_ENV"
           echo "AAB_NAME=$NEW_AAB" >> "$GITHUB_ENV"
+          echo "apk_name=$NEW_APK" >> "$GITHUB_OUTPUT"
+          echo "aab_name=$NEW_AAB" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signed artifacts
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          APK="androidApp/build/outputs/apk/release/$APK_NAME"
+          AAB="androidApp/build/outputs/bundle/release/$AAB_NAME"
+          CERT="$RUNNER_TEMP/release-cert.der"
+          keytool -exportcert \
+            -alias "$RELEASE_KEY_ALIAS" \
+            -keystore "$RELEASE_KEYSTORE" \
+            -storepass:env RELEASE_STORE_PASSWORD \
+            -file "$CERT"
+          EXPECTED_CERT=$(sha256sum "$CERT" | cut -d' ' -f1)
+          APK_VERIFY=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" \
+            verify --verbose --print-certs "$APK")
+          echo "$APK_VERIFY"
+          SIGNER_COUNT=$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' <<< "$APK_VERIFY")
+          ACTUAL_CERT=$(awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2; exit}' <<< "$APK_VERIFY")
+          test "$SIGNER_COUNT" -eq 1
+          test "$ACTUAL_CERT" = "$EXPECTED_CERT"
+          if ! JAR_VERIFY=$(LC_ALL=C jarsigner \
+            -J-Duser.language=en -J-Duser.country=US \
+            -verify -strict \
+            -keystore "$RELEASE_KEYSTORE" \
+            -storepass:env RELEASE_STORE_PASSWORD \
+            "$AAB" "$RELEASE_KEY_ALIAS" 2>&1); then
+            echo "$JAR_VERIFY"
+            exit 1
+          fi
+          echo "$JAR_VERIFY"
+          grep -Fqx 'jar verified.' <<< "$JAR_VERIFY"
 
       - name: Extract release notes from CHANGELOG.md
-        # The release page used to carry nothing but a compare link,
-        # which tells a person deciding whether to install exactly
-        # nothing. CHANGELOG.md is the source; the app ships the same
-        # text so it is readable with no network.
+        # CHANGELOG.md is the source for human-readable release notes;
+        # the app ships the same text so it remains available offline.
         run: |
           set -e
           NOTES=$(awk -v v="## $VERSION_NAME" '
@@ -112,23 +190,70 @@ jobs:
             echo "::error::CHANGELOG.md has no '## $VERSION_NAME' section. Add one before tagging."
             exit 1
           fi
+          mkdir -p release-output
           {
-            echo 'NOTES<<CHANGELOG_EOF'
             echo "$NOTES"
             echo ''
             echo '---'
             echo ''
             echo 'Built and signed by CI from the tag. `versionName`/`versionCode` derive from it,'
             echo 'so what you install matches what this page advertises.'
-            echo 'CHANGELOG_EOF'
-          } >> "$GITHUB_ENV"
+          } > release-output/release-notes.md
+
+      - name: Stage verified release bundle
+        run: |
+          set -euo pipefail
+          cp "androidApp/build/outputs/apk/release/$APK_NAME" release-output/
+          cp "androidApp/build/outputs/bundle/release/$AAB_NAME" release-output/
+          (
+            cd release-output
+            sha256sum "$APK_NAME" "$AAB_NAME" release-notes.md > SHA256SUMS
+          )
+
+      - name: Transfer verified release bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-release-${{ env.VERSION_NAME }}
+          path: |
+            release-output/${{ env.APK_NAME }}
+            release-output/${{ env.AAB_NAME }}
+            release-output/release-notes.md
+            release-output/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-release-${{ needs.build.outputs.version_name }}
+          path: release-output
+
+      - name: Verify transferred checksums
+        working-directory: release-output
+        env:
+          APK_NAME: ${{ needs.build.outputs.apk_name }}
+          AAB_NAME: ${{ needs.build.outputs.aab_name }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$AAB_NAME" "$APK_NAME" SHA256SUMS release-notes.md | sort > "$RUNNER_TEMP/expected-files"
+          find . -maxdepth 1 -type f -printf '%f\n' | sort > "$RUNNER_TEMP/actual-files"
+          diff -u "$RUNNER_TEMP/expected-files" "$RUNNER_TEMP/actual-files"
+          sha256sum --check --strict SHA256SUMS
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
-          name: MeshCore Hardened ${{ env.VERSION_NAME }}
-          body: ${{ env.NOTES }}
+          name: MeshCore Hardened ${{ needs.build.outputs.version_name }}
+          body_path: release-output/release-notes.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            androidApp/build/outputs/apk/release/${{ env.APK_NAME }}
-            androidApp/build/outputs/bundle/release/${{ env.AAB_NAME }}
+            release-output/${{ needs.build.outputs.apk_name }}
+            release-output/${{ needs.build.outputs.aab_name }}
+            release-output/SHA256SUMS

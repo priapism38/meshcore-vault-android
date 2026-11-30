@@ -233,6 +233,7 @@ class MeshCoreService : Service() {
             nowSeconds = { System.currentTimeMillis() / 1000 },
             log = { diagnostics.log("Engine", it) },
             sessionActive = { storageSession?.active == true },
+            loginPendingStore = FileLoginPendingStore(applicationContext.noBackupFilesDir),
         )
         // The phone's region lives in the radio's RAM; restore it so the
         // handshake re-asserts it, and keep what the user sets.

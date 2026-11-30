@@ -4,6 +4,8 @@ import io.github.thatsfguy.meshcore.crypto.CryptoProvider
 import io.github.thatsfguy.meshcore.protocol.ConfigBackup
 import io.github.thatsfguy.meshcore.util.toHex
 import io.github.thatsfguy.meshcore.util.hexToBytesOrNull
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Gathers a [ConfigBackup] out of this phone's state, and applies one
@@ -25,6 +27,7 @@ class ConfigBackupRepository(
     private val db: MeshCoreDatabase,
     private val crypto: CryptoProvider,
 ) {
+    private val backupCrypto = BackupCryptography(crypto)
 
     /** Which parts of a parsed backup to actually apply. */
     data class ApplyOptions(
@@ -47,6 +50,8 @@ class ConfigBackupRepository(
         val contactsQueued: Int = 0,
         /** Things we chose not to do, with the reason. Shown verbatim. */
         val skipped: List<String> = emptyList(),
+        /** The caller must close this operation's keys after radio writes. */
+        val channelKeys: RestoredChannelKeys = RestoredChannelKeys(),
     )
 
     // ------------------------------------------------------------------
@@ -121,7 +126,7 @@ class ConfigBackupRepository(
     ): String {
         val plain = gatherPlain(selfKeyHex, appVersion, nowSeconds)
         val secretList = if (passphrase == null) emptyList() else gatherSecrets(selfKeyHex)
-        return ConfigBackup.encode(crypto, plain, secretList, passphrase)
+        return backupCrypto.encode(plain, secretList, passphrase)
     }
 
     // ------------------------------------------------------------------
@@ -141,6 +146,22 @@ class ConfigBackupRepository(
         options: ApplyOptions,
         passphrase: String? = null,
         currentSelfKeyHex: String = "",
+    ): ApplyResult {
+        val channelKeys = RestoredChannelKeys()
+        return try {
+            applyInto(parsed, options, passphrase, currentSelfKeyHex, channelKeys)
+        } catch (failure: Throwable) {
+            channelKeys.close()
+            throw failure
+        }
+    }
+
+    private suspend fun applyInto(
+        parsed: ConfigBackup.Parsed,
+        options: ApplyOptions,
+        passphrase: String?,
+        currentSelfKeyHex: String,
+        channelKeys: RestoredChannelKeys,
     ): ApplyResult {
         val skipped = ArrayList<String>()
         var settingsRestored = 0
@@ -192,11 +213,11 @@ class ConfigBackupRepository(
                 sealed == null -> skipped += "no encrypted section in this file"
                 passphrase == null -> skipped += "secrets need the passphrase"
                 else -> {
-                    val opened = ConfigBackup.openSecrets(crypto, sealed, passphrase)
+                    val opened = backupCrypto.open(sealed, passphrase)
                     if (opened == null) {
                         skipped += "the passphrase did not open the encrypted section"
                     } else {
-                        secretsRestored = restoreSecrets(opened, skipped)
+                        secretsRestored = restoreSecrets(opened, skipped, channelKeys)
                     }
                 }
             }
@@ -210,43 +231,54 @@ class ConfigBackupRepository(
             channelsQueued = if (options.channels) parsed.plain.channels.size else 0,
             contactsQueued = if (options.contacts) parsed.plain.contacts.size else 0,
             skipped = skipped,
+            channelKeys = channelKeys,
         )
     }
 
     private suspend fun restoreSecrets(
         opened: List<ConfigBackup.BackupSecret>,
         skipped: MutableList<String>,
+        channelKeys: RestoredChannelKeys,
     ): Int {
         var restored = 0
         for (secret in opened) {
+            currentCoroutineContext().ensureActive()
             val bytes = hexToBytesOrNull(secret.valueHex) ?: continue
-            val ok = when {
-                secret.slot == SLOT_IDENTITY ->
-                    secrets.storeIdentitySeed(bytes)
+            var channelKeyOwned = false
+            val ok = try {
+                when {
+                    secret.slot == SLOT_IDENTITY ->
+                        secrets.storeIdentitySeed(bytes)
 
-                secret.slot.startsWith(SLOT_CHANNEL_PSK) -> {
-                    // Channel PSKs are re-sealed when the channel itself
-                    // is written to the radio; holding them here would
-                    // mean a second copy outside the Keystore.
-                    pendingChannelPsks[secret.slot.removePrefix(SLOT_CHANNEL_PSK).toIntOrNull()
-                        ?: continue] = bytes
-                    true
+                    secret.slot.startsWith(SLOT_CHANNEL_PSK) -> {
+                        val index = secret.slot.removePrefix(SLOT_CHANNEL_PSK).toIntOrNull()
+                        if (index == null || index !in 0..255 || bytes.size != 16) {
+                            skipped += "invalid channel key in backup"
+                            continue
+                        }
+                        channelKeys.put(index, bytes)
+                        channelKeyOwned = true
+                        true
+                    }
+
+                    secret.slot.startsWith("login_") || secret.slot.startsWith("guest_") -> {
+                        val guest = secret.slot.startsWith("guest_")
+                        val keyHex = secret.slot.removePrefix(if (guest) "guest_" else "login_")
+                        secrets.storeLoginPassword(keyHex, bytes.decodeToString(), guest)
+                    }
+
+                    secret.slot.startsWith("community_") ->
+                        secrets.storeCommunitySecret(secret.slot.removePrefix("community_"), bytes)
+
+                    else -> {
+                        skipped += "unknown secret slot '${secret.slot}'"
+                        false
+                    }
                 }
-
-                secret.slot.startsWith("login_") || secret.slot.startsWith("guest_") -> {
-                    val guest = secret.slot.startsWith("guest_")
-                    val keyHex = secret.slot.removePrefix(if (guest) "guest_" else "login_")
-                    secrets.storeLoginPassword(keyHex, bytes.decodeToString(), guest)
-                }
-
-                secret.slot.startsWith("community_") ->
-                    secrets.storeCommunitySecret(secret.slot.removePrefix("community_"), bytes)
-
-                else -> {
-                    skipped += "unknown secret slot '${secret.slot}'"
-                    false
-                }
+            } finally {
+                if (!channelKeyOwned) bytes.fill(0)
             }
+            currentCoroutineContext().ensureActive()
             if (ok) restored++
         }
         if (restored < opened.size && skipped.none { it.startsWith("unknown secret") }) {
@@ -256,12 +288,6 @@ class ConfigBackupRepository(
         }
         return restored
     }
-
-    /**
-     * PSKs pulled out of a restored backup, waiting for the caller to
-     * write the matching channel slot to the radio. Cleared once used.
-     */
-    val pendingChannelPsks = LinkedHashMap<Int, ByteArray>()
 
     companion object {
         const val SLOT_CHANNEL_PSK = "channel_psk_"

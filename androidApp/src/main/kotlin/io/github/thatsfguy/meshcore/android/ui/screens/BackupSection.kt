@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.thatsfguy.meshcore.android.storage.ConfigBackupRepository
 import io.github.thatsfguy.meshcore.android.ui.MeshCoreViewModel
 import io.github.thatsfguy.meshcore.protocol.ConfigBackup
@@ -43,10 +44,13 @@ fun BackupSection(vm: MeshCoreViewModel) {
     var pendingExport by remember { mutableStateOf<String?>(null) }
     var importPreview by remember { mutableStateOf<ConfigBackup.Parsed?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
+    val busy by vm.backupBusy.collectAsStateWithLifecycle()
+    var pickingFile by remember { mutableStateOf(false) }
 
     val createFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
+        pickingFile = false
         val text = pendingExport
         pendingExport = null
         if (uri == null || text == null) return@rememberLauncherForActivityResult
@@ -56,6 +60,7 @@ fun BackupSection(vm: MeshCoreViewModel) {
     val openFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
+        pickingFile = false
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val parsed = vm.readBackupFile(uri)
@@ -72,9 +77,15 @@ fun BackupSection(vm: MeshCoreViewModel) {
             "phone gives it, so what goes in is a decision, not a default.",
     )
     ButtonFlowRow {
-        TextButton(onClick = { exportPrompt = true }) { Text("Export configuration…") }
-        TextButton(onClick = { openFile.launch(arrayOf("*/*")) }) { Text("Import configuration…") }
+        TextButton(onClick = { exportPrompt = true }, enabled = !busy && !pickingFile) {
+            Text("Export configuration…")
+        }
+        TextButton(onClick = {
+            pickingFile = true
+            openFile.launch(arrayOf("*/*"))
+        }, enabled = !busy && !pickingFile) { Text("Import configuration…") }
     }
+    if (busy) HintText("Working on the backup…")
     note?.let { HintText(it) }
 
     if (exportPrompt) {
@@ -89,6 +100,7 @@ fun BackupSection(vm: MeshCoreViewModel) {
                         note = "Couldn't build the backup."
                     } else {
                         pendingExport = text
+                        pickingFile = true
                         createFile.launch(ConfigBackupRepository.suggestedFileName(vm.nowSeconds()))
                     }
                 }

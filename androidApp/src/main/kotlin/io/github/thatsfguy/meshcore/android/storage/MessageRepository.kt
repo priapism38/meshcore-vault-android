@@ -5,6 +5,7 @@ import io.github.thatsfguy.meshcore.android.StorageSession
 import io.github.thatsfguy.meshcore.presentation.Inbox
 import io.github.thatsfguy.meshcore.presentation.RepeaterSignals
 import io.github.thatsfguy.meshcore.protocol.Codes
+import io.github.thatsfguy.meshcore.protocol.CliExchange
 import io.github.thatsfguy.meshcore.protocol.ReactionRouting
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.engine.MeshEvent
@@ -465,6 +466,11 @@ class MessageRepository internal constructor(
                 ) {
                     return@withSession
                 }
+                // A value-only CLI reply could contain a password from an
+                // earlier process. Omit every value at the persistence
+                // boundary; in-memory request context cannot establish safety.
+                if (event.suppressHistory || (event.txtType == Codes.TXT_TYPE_CLI_DATA &&
+                        CliExchange.shapeOf(event.text) == CliExchange.Shape.Value)) return@withSession
                 // CLI replies can echo secrets (`get guest.password`,
                 // `get prv.key`); redact before they become durable rows.
                 // Secrets only: the `OK - mac: …` answer to `start ota`

@@ -536,21 +536,8 @@ class MeshCoreViewModel internal constructor(
         it?.diagnostics?.lines ?: flowOf(emptyList())
     }.stateIn(storageScope, SharingStarted.Eagerly, emptyList())
 
-    /** Login results etc. surfaced as one-shot UI messages. */
+    /** Correlated operation results surfaced as one-shot UI messages. */
     val transientMessage = MutableStateFlow<String?>(null)
-
-    init {
-        storageScope.launch {
-            _service.flatMapLatest { it?.engine?.meshEvents ?: flowOf() }.collect { ev ->
-                when (ev) {
-                    is MeshEvent.LoginResult ->
-                        transientMessage.value =
-                            if (ev.success) "Login accepted" else "Login failed"
-                    else -> Unit
-                }
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // DB-backed flows (selfKey-scoped)
@@ -2383,6 +2370,11 @@ class MeshCoreViewModel internal constructor(
                     floodFallbackEnabled = prefs.floodFallbackOnLastRetry,
                 )
             }.getOrDefault(io.github.thatsfguy.meshcore.engine.LoginOutcome.NoAnswer)
+            if (outcome.credentialUnresolved) {
+                _loginError.value = _loginError.value + (keyHex to
+                    "The app cannot safely match a new login to earlier radio replies. Wait for the pending replies before trying again. Reconnecting or restarting the app does not clear this protection.")
+                return@withRadioSession LoginResult(AdminSession.None, false, sealFailed = false, attempted = false)
+            }
             // Only seal a credential the node actually accepted.
             //
             // The result is not optional. On a device whose Keystore
@@ -3418,6 +3410,21 @@ class MeshCoreViewModel internal constructor(
 
     // --- Config backup / restore (PARITY §1) ---
 
+    private val backupOperations = kotlinx.coroutines.sync.Mutex()
+    private val mutableBackupBusy = MutableStateFlow(false)
+    val backupBusy: StateFlow<Boolean> = mutableBackupBusy
+
+    private suspend fun <T> withBackupOperation(block: suspend () -> T): T {
+        backupOperations.lock()
+        try {
+            mutableBackupBusy.value = true
+            return block()
+        } finally {
+            mutableBackupBusy.value = false
+            backupOperations.unlock()
+        }
+    }
+
     private val crypto by lazy {
         io.github.thatsfguy.meshcore.platform.androidCryptoProvider()
     }
@@ -3443,47 +3450,53 @@ class MeshCoreViewModel internal constructor(
 
     /** Render a backup; null on failure. [passphrase] null = no secrets. */
     suspend fun buildBackup(passphrase: String?): String? = storageSession.withSession {
-        runCatchingRadio {
-            backupRepo.export(
-                selfKeyHex = selfKeyHex(),
-                appVersion = appVersionName(),
-                nowSeconds = nowSeconds(),
-                passphrase = passphrase,
-            )
-        }.getOrNull()
+        withBackupOperation {
+            runCatchingRadio {
+                backupRepo.export(
+                    selfKeyHex = selfKeyHex(),
+                    appVersion = appVersionName(),
+                    nowSeconds = nowSeconds(),
+                    passphrase = passphrase,
+                )
+            }.getOrNull()
+        }
     }
 
     suspend fun writeBackupFile(uri: android.net.Uri, text: String): String = storageSession.withSession {
-        withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatchingRadio {
-                getApplication<Application>().contentResolver.openOutputStream(uri)?.use {
-                    it.write(text.encodeToByteArray())
-                } ?: error("could not open the file for writing")
-                "Backup written."
-            }.getOrElse { "Backup failed: ${it.message}" }
+        withBackupOperation {
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatchingRadio {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use {
+                        it.write(text.encodeToByteArray())
+                    } ?: error("could not open the file for writing")
+                    "Backup written."
+                }.getOrElse { "Backup failed: ${it.message}" }
+            }
         }
     }
 
     /** Read and parse a picked file; null when it isn't a backup. */
     suspend fun readBackupFile(uri: android.net.Uri): ConfigBackup.Parsed? = storageSession.withSession {
-        withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatchingRadio {
-                val bytes = getApplication<Application>().contentResolver
-                    .openInputStream(uri)?.use { stream ->
-                        // A picked file is arbitrary. Read a bounded
-                        // prefix rather than pulling a multi-gigabyte
-                        // "backup" into memory on the user's behalf.
-                        val buf = ByteArray(MAX_BACKUP_BYTES)
-                        var filled = 0
-                        while (filled < buf.size) {
-                            val n = stream.read(buf, filled, buf.size - filled)
-                            if (n <= 0) break
-                            filled += n
-                        }
-                        buf.copyOf(filled)
-                    } ?: return@runCatchingRadio null
-                ConfigBackup.decode(bytes.decodeToString())
-            }.getOrNull()
+        withBackupOperation {
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatchingRadio {
+                    val bytes = getApplication<Application>().contentResolver
+                        .openInputStream(uri)?.use { stream ->
+                            // A picked file is arbitrary. Read a bounded
+                            // prefix rather than pulling a multi-gigabyte
+                            // "backup" into memory on the user's behalf.
+                            val buf = ByteArray(MAX_BACKUP_BYTES)
+                            var filled = 0
+                            while (filled < buf.size) {
+                                val n = stream.read(buf, filled, buf.size - filled)
+                                if (n <= 0) break
+                                filled += n
+                            }
+                            buf.copyOf(filled)
+                        } ?: return@runCatchingRadio null
+                    ConfigBackup.decode(bytes.decodeToString())
+                }.getOrNull()
+            }
         }
     }
 
@@ -3492,72 +3505,60 @@ class MeshCoreViewModel internal constructor(
         options: io.github.thatsfguy.meshcore.android.storage.ConfigBackupRepository.ApplyOptions,
         passphrase: String?,
     ): String = storageSession.withSession {
-        // Capture even an absent/unidentified radio before local restore suspends.
-        val selected = _service.value
-        val snapshot = selected?.engine?.radioSnapshots?.value
-        val svc = selected?.takeIf { snapshot?.selfInfo != null }
-        val self = snapshot?.selfInfo?.publicKeyHex.orEmpty()
-        val restore: suspend () -> String = restore@{
-        try {
-            val result = runCatchingRadio {
-                backupRepo.apply(parsed, options, passphrase, currentSelfKeyHex = self)
-            }.getOrElse { return@restore "Restore failed: ${it.message}" }
-
-            // Radio-side writes happen here, one at a time, because they go
-            // through the same serialised command queue as everything else.
-            var channelsWritten = 0
-            if (svc != null && options.channels) {
-                for (channel in parsed.plain.channels) {
-                    val psk = backupRepo.pendingChannelPsks[channel.index] ?: continue
-                    val ok = runCatchingRadio { svc.engine.setChannel(channel.index, channel.name, psk) }
-                        .getOrDefault(false)
-                    if (ok) channelsWritten++
-                }
-            }
-            // Contacts, same serialised queue as the channels above.
-            //
-            // These used to be counted and then abandoned, with the result
-            // string admitting "Contacts were not written" at the end of a
-            // long sentence. Restoring a backup onto a new radio therefore
-            // produced an app with no contacts and no obvious reason why.
-            var contactsWritten = 0
-            if (svc != null && options.contacts) {
-                for (contact in parsed.plain.contacts) {
-                    val key = hexToBytesOrNull(contact.keyHex) ?: continue
-                    val ok = runCatchingRadio {
-                        svc.engine.addContactFromCard(key, contact.name, contact.type)
-                    }.getOrDefault(false)
-                    if (ok) contactsWritten++
-                }
-                // The list the UI shows mirrors the radio, so re-read it
-                // rather than waiting for whatever refresh comes next.
-                if (contactsWritten > 0) runCatchingRadio { svc.engine.syncContacts() }
-            }
-            regionRevision.value++
-
-            buildString {
-                append("Restored: ${result.settingsRestored} setting(s)")
-                if (result.regionsRestored > 0) append(", ${result.regionsRestored} region(s)")
-                if (result.secretsRestored > 0) append(", ${result.secretsRestored} secret(s)")
-                if (options.channels) {
-                    // Channels without their key can't be written, and saying
-                    // "restored 4 channels" when 4 arrived empty would be a lie.
-                    append(", $channelsWritten of ${parsed.plain.channels.size} channel(s)")
-                }
-                if (options.contacts) {
-                    append(", $contactsWritten of ${parsed.plain.contacts.size} contact(s)")
-                    if (svc == null) {
-                        append(" (connect a radio to restore contacts)")
+        withBackupOperation {
+            // Capture even an absent/unidentified radio before local restore suspends.
+            val selected = _service.value
+            val snapshot = selected?.engine?.radioSnapshots?.value
+            val svc = selected?.takeIf { snapshot?.selfInfo != null }
+            val self = snapshot?.selfInfo?.publicKeyHex.orEmpty()
+            val restore: suspend () -> String = restore@{
+                val result = runCatchingRadio {
+                    backupRepo.apply(parsed, options, passphrase, currentSelfKeyHex = self)
+                }.getOrElse { return@restore "Restore failed: ${it.message}" }
+                try {
+                    // Each restore owns its keys, including across suspending
+                    // radio writes; another import cannot supply or clear them.
+                    var channelsWritten = 0
+                    if (svc != null && options.channels) {
+                        channelsWritten = result.channelKeys.writeTo(parsed.plain.channels) { channel, psk ->
+                            runCatchingRadio { svc.engine.setChannel(channel.index, channel.name, psk) }
+                                .getOrDefault(false)
+                        }
                     }
+                    var contactsWritten = 0
+                    if (svc != null && options.contacts) {
+                        for (contact in parsed.plain.contacts) {
+                            val key = hexToBytesOrNull(contact.keyHex) ?: continue
+                            val ok = runCatchingRadio {
+                                svc.engine.addContactFromCard(key, contact.name, contact.type)
+                            }.getOrDefault(false)
+                            if (ok) contactsWritten++
+                        }
+                        // The UI mirrors the radio, so refresh after writes.
+                        if (contactsWritten > 0) runCatchingRadio { svc.engine.syncContacts() }
+                    }
+                    regionRevision.value++
+
+                    buildString {
+                        append("Restored: ${result.settingsRestored} setting(s)")
+                        if (result.regionsRestored > 0) append(", ${result.regionsRestored} region(s)")
+                        if (result.secretsRestored > 0) append(", ${result.secretsRestored} secret(s)")
+                        if (options.channels) {
+                            append(", $channelsWritten of ${parsed.plain.channels.size} channel(s)")
+                        }
+                        if (options.contacts) {
+                            append(", $contactsWritten of ${parsed.plain.contacts.size} contact(s)")
+                            if (svc == null) append(" (connect a radio to restore contacts)")
+                        }
+                        for (skip in result.skipped) append(". Skipped: $skip")
+                    }
+                } finally {
+                    result.channelKeys.close()
                 }
-                for (skip in result.skipped) append(". Skipped: $skip")
             }
-        } finally {
-            backupRepo.pendingChannelPsks.clear()
+            if (svc == null) restore()
+            else withContext(snapshot!!.context) { svc.engine.withRadioOperation { restore() } }
         }
-        }
-        if (svc == null) restore()
-        else withContext(snapshot!!.context) { svc.engine.withRadioOperation { restore() } }
     }
 
     private fun appVersionName(): String = runCatchingRadio {

@@ -28,6 +28,13 @@ class LogRedactionTest {
     }
 
     @Test
+    fun multiwordSecretsAreRedactedToTheEndOfTheLine() {
+        assertEquals("password [REDACTED]", LogRedaction.redactSecrets("password several secret words"))
+        assertEquals("set guest.password [REDACTED]", LogRedaction.redactSecrets("set guest.password several secret words"))
+        assertEquals("set bridge.secret [REDACTED]", LogRedaction.redactSecrets("set bridge.secret several secret words"))
+    }
+
+    @Test
     fun aChannelKeyIsRedacted() {
         // A captured 16-byte PSK in hex.
         val psk = "8b3387e9c5cdea6ac9e5edbaa115cd72"

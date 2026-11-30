@@ -1,6 +1,7 @@
 package io.github.thatsfguy.meshcore.protocol
 
 import io.github.thatsfguy.meshcore.platform.AndroidCryptoProvider
+import io.github.thatsfguy.meshcore.crypto.CryptoProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -260,6 +261,49 @@ class ConfigBackupTest {
             .replace(" ${ConfigBackup.KDF_ITERATIONS} ", " 999999999 ")
         val parsed = ConfigBackup.decode(text)!!
         assertNull(parsed.sealed, "an absurd iteration count was accepted")
+    }
+
+    @Test
+    fun malformedSealedParametersAreRejectedBeforeDerivingAKey() {
+        var hmacCalls = 0
+        val counting = object : CryptoProvider by crypto {
+            override fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+                hmacCalls++
+                error("invalid parameters reached PBKDF2")
+            }
+        }
+        fun shape(iterations: Int = 1, salt: ByteArray = ByteArray(16), nonce: ByteArray = ByteArray(12),
+            ciphertext: ByteArray = ByteArray(16)) =
+            ConfigBackup.SealedSection(iterations, salt, nonce, ciphertext, ByteArray(0))
+        val malformed = listOf(
+            shape(iterations = 0),
+            shape(iterations = ConfigBackup.MAX_ITERATIONS + 1),
+            shape(salt = ByteArray(15)),
+            shape(salt = ByteArray(17)),
+            shape(nonce = ByteArray(11)),
+            shape(nonce = ByteArray(13)),
+            shape(ciphertext = ByteArray(15)),
+            shape(ciphertext = ByteArray(1_048_577)),
+        )
+        for (sealed in malformed) assertNull(ConfigBackup.openSecrets(counting, sealed, "passphrase"))
+        assertEquals(0, hmacCalls)
+    }
+
+    @Test
+    fun decoderBoundsKdfSaltNonceCiphertextAndHeaderVersion() {
+        fun parsed(iterations: Int = 1, saltBytes: Int = 16, nonceBytes: Int = 12,
+            cipherBytes: Int = 16, version: Int = 1): ConfigBackup.Parsed = ConfigBackup.decode(
+            "${ConfigBackup.MAGIC} v1\n" +
+                "kdf pbkdf2-hmac-sha256 $iterations ${"ab".repeat(saltBytes)} ${"cd".repeat(nonceBytes)} v$version\n" +
+                "sealed ${"00".repeat(cipherBytes)}\n",
+        )!!
+        assertNotNull(parsed(iterations = ConfigBackup.MAX_ITERATIONS).sealed)
+        assertNull(parsed(iterations = ConfigBackup.MAX_ITERATIONS + 1).sealed)
+        assertNull(parsed(saltBytes = 15).sealed)
+        assertNull(parsed(saltBytes = 17).sealed)
+        assertNull(parsed(nonceBytes = 11).sealed)
+        assertNull(parsed(cipherBytes = 15).sealed)
+        assertNull(parsed(version = 2).sealed)
     }
 
     @Test

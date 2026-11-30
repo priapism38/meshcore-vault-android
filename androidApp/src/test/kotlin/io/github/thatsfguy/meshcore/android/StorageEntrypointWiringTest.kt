@@ -1,8 +1,11 @@
 package io.github.thatsfguy.meshcore.android
 
 import java.nio.file.Files
+import java.io.File
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -60,12 +63,81 @@ class StorageEntrypointWiringTest {
             val synced = mutableListOf<String>()
             val auth = FileStorageAuthorization(directory) { synced += it.name }
             assertTrue(auth.isAuthorized())
-            assertEquals(listOf(directory.name, "storage-session"), synced)
+            assertEquals(listOf("storage-session-initializing", directory.name), synced)
             auth.revoke()
             assertEquals("storage-session", synced.last())
             auth.authorize()
             assertTrue(auth.isAuthorized())
             assertEquals(4, synced.size)
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
+    fun interruptedInitialPermitWriteCanRecoverOnProcessRestart() {
+        val directory = Files.createTempDirectory("storage-session").toFile()
+        try {
+            val interrupted = FileStorageAuthorization(directory, writePermitFile = { file, _ ->
+                file.writeText("partial")
+                throw IOException("disk full")
+            }, syncDirectory = {})
+            assertFailsWith<IOException> { interrupted.isAuthorized() }
+            assertFalse(File(directory, "storage-session").exists())
+            assertEquals("partial", File(directory, "storage-session-initializing/authorizing").readText())
+
+            assertTrue(FileStorageAuthorization(directory) {}.isAuthorized())
+            assertFalse(File(directory, "storage-session-initializing").exists())
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
+    fun preparedInitialPermitCanRecoverBeforeAndAfterPublication() {
+        for (failureAt in listOf("storage-session-initializing", "parent")) {
+            val directory = Files.createTempDirectory("storage-session").toFile()
+            try {
+                val interrupted = FileStorageAuthorization(directory) { target ->
+                    if (target.name == failureAt || (failureAt == "parent" && target == directory)) {
+                        throw IOException("interrupted directory sync")
+                    }
+                }
+                assertFailsWith<IOException> { interrupted.isAuthorized() }
+                assertEquals(failureAt == "parent", File(directory, "storage-session").exists())
+
+                assertTrue(FileStorageAuthorization(directory) {}.isAuthorized())
+                assertFalse(File(directory, "storage-session-initializing").exists())
+            } finally { directory.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun abandonedPreparationCannotReauthorizeAnEstablishedRevocation() {
+        val directory = Files.createTempDirectory("storage-session").toFile()
+        try {
+            // Leave a complete prepared permit as if the first process died
+            // immediately before publishing the initial directory.
+            val interrupted = FileStorageAuthorization(directory) { target ->
+                if (target.name == "storage-session-initializing") throw IOException("interrupted")
+            }
+            assertFailsWith<IOException> { interrupted.isAuthorized() }
+            FileStorageAuthorization(directory) {}.revoke()
+
+            val restarted = FileStorageAuthorization(directory) {}
+            repeat(3) { assertFalse(restarted.isAuthorized()) }
+            assertTrue(File(directory, "storage-session-initializing/authorized").isFile)
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
+    fun denialAppearingBeforeInitialPublicationIsNotOverwritten() {
+        val directory = Files.createTempDirectory("storage-session").toFile()
+        try {
+            val interrupted = FileStorageAuthorization(directory) { target ->
+                if (target.name == "storage-session-initializing") {
+                    assertTrue(File(directory, "storage-session").mkdir())
+                }
+            }
+            assertFailsWith<IllegalStateException> { interrupted.isAuthorized() }
+            assertFalse(FileStorageAuthorization(directory) {}.isAuthorized())
+            assertFalse(File(directory, "storage-session/authorized").exists())
         } finally { directory.deleteRecursively() }
     }
 }

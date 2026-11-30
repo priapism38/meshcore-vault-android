@@ -174,6 +174,7 @@ object ConfigBackup {
         plain: Plain,
         secrets: List<BackupSecret> = emptyList(),
         passphrase: String? = null,
+        checkCancelled: () -> Unit = {},
     ): String {
         val sb = StringBuilder()
         sb.appendLine("$MAGIC v$VERSION")
@@ -225,11 +226,19 @@ object ConfigBackup {
         val header = sealedHeader(KDF_ITERATIONS, salt, nonce)
         val key = pbkdf2HmacSha256(
             crypto, passphrase.encodeToByteArray(), salt, KDF_ITERATIONS, KEY_BYTES,
+            checkCancelled,
         )
         val body = secrets.joinToString("\n") { "${escape(it.slot)} ${escape(it.valueHex)}" }
         // The header is authenticated but not encrypted: editing the
         // iteration count or salt in the file breaks the tag.
-        val ct = crypto.aesGcmSeal(key, nonce, body.encodeToByteArray(), header.encodeToByteArray())
+        val ct = try {
+            checkCancelled()
+            val bytes = body.encodeToByteArray()
+            require(bytes.size <= MAX_CIPHERTEXT_BYTES - GCM_TAG_BYTES) { "backup secrets are too large" }
+            crypto.aesGcmSeal(key, nonce, bytes, header.encodeToByteArray())
+        } finally {
+            key.fill(0)
+        }
         sb.appendLine(header)
         sb.appendLine("sealed ${ct.toHex()}")
         return sb.toString()
@@ -327,14 +336,15 @@ object ConfigBackup {
                 }
                 "kdf" -> {
                     val parts = rest.split(' ')
-                    if (parts.size >= 4 && parts[0] == "pbkdf2-hmac-sha256") {
+                    if (parts.size == 5 && parts[0] == "pbkdf2-hmac-sha256" && parts[4] == "v$VERSION") {
                         val iters = parts[1].toIntOrNull()
                         val salt = hexOrNull(parts[2])
                         val nonce = hexOrNull(parts[3])
                         // An absurd iteration count is a denial-of-service
                         // on import, not a stronger file.
                         if (iters != null && iters in 1..MAX_ITERATIONS &&
-                            salt != null && nonce != null && nonce.size == NONCE_BYTES
+                            salt != null && salt.size == SALT_BYTES &&
+                            nonce != null && nonce.size == NONCE_BYTES
                         ) {
                             kdfHeader = line
                             kdfIterations = iters
@@ -348,7 +358,9 @@ object ConfigBackup {
                     val salt = kdfSalt
                     val nonce = kdfNonce
                     val header = kdfHeader
-                    if (ct != null && salt != null && nonce != null && header != null) {
+                    if (ct != null && ct.size in GCM_TAG_BYTES..MAX_CIPHERTEXT_BYTES &&
+                        salt != null && nonce != null && header != null
+                    ) {
                         sealedSection = SealedSection(
                             kdfIterations, salt, nonce, ct, header.encodeToByteArray(),
                         )
@@ -384,8 +396,15 @@ object ConfigBackup {
         crypto: CryptoProvider,
         sealed: SealedSection,
         passphrase: String,
+        checkCancelled: () -> Unit = {},
     ): List<BackupSecret>? {
         if (!crypto.supportsAuthenticatedEncryption) return null
+        // Repeat bounds here because callers can construct SealedSection
+        // directly, without going through decode(). Reject before any KDF.
+        if (sealed.iterations !in 1..MAX_ITERATIONS || sealed.salt.size != SALT_BYTES ||
+            sealed.nonce.size != NONCE_BYTES ||
+            sealed.ciphertext.size !in GCM_TAG_BYTES..MAX_CIPHERTEXT_BYTES
+        ) return null
         // An empty passphrase can never be right (encode enforces a
         // floor), and it would otherwise throw out of the KDF — the
         // user tapping "unlock" on an empty field must get "no", not a
@@ -393,20 +412,29 @@ object ConfigBackup {
         if (passphrase.isEmpty()) return null
         val key = pbkdf2HmacSha256(
             crypto, passphrase.encodeToByteArray(), sealed.salt, sealed.iterations, KEY_BYTES,
+            checkCancelled,
         )
-        val plain = crypto.aesGcmOpen(key, sealed.nonce, sealed.ciphertext, sealed.aad)
-            ?: return null
-        return plain.decodeToString()
-            .lineSequence()
-            .mapNotNull { line ->
-                val parts = line.trim().split(' ', limit = 2)
-                if (parts.size != 2) return@mapNotNull null
-                val slot = unescape(parts[0])
-                val value = unescape(parts[1])
-                if (slot.isEmpty() || !isHex(value)) null else BackupSecret(slot, value.lowercase())
-            }
-            .take(MAX_ROWS)
-            .toList()
+        val plain = try {
+            checkCancelled()
+            crypto.aesGcmOpen(key, sealed.nonce, sealed.ciphertext, sealed.aad) ?: return null
+        } finally {
+            key.fill(0)
+        }
+        return try {
+            plain.decodeToString()
+                .lineSequence()
+                .mapNotNull { line ->
+                    val parts = line.trim().split(' ', limit = 2)
+                    if (parts.size != 2) return@mapNotNull null
+                    val slot = unescape(parts[0])
+                    val value = unescape(parts[1])
+                    if (slot.isEmpty() || !isHex(value)) null else BackupSecret(slot, value.lowercase())
+                }
+                .take(MAX_ROWS)
+                .toList()
+        } finally {
+            plain.fill(0)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -417,7 +445,11 @@ object ConfigBackup {
     private const val MAX_NAME = 64
     private const val MAX_ROWS = 2048
     private const val MAX_CHANNEL_INDEX = 255
-    private const val MAX_ITERATIONS = 10_000_000
+    // Version 1 exports always use 600k. Allow twice that work for existing
+    // compatible files, rather than letting a picked file demand 10m rounds.
+    const val MAX_ITERATIONS = 1_200_000
+    private const val GCM_TAG_BYTES = 16
+    private const val MAX_CIPHERTEXT_BYTES = 1_048_576
 
     /** Spaces and newlines are the field/record separators, so they escape. */
     internal fun escape(s: String): String = s

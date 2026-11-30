@@ -11,8 +11,9 @@ package io.github.thatsfguy.meshcore.util
  */
 object LogRedaction {
 
-    private val PRV_KEY = Regex("""(set\s+prv\.key\s+)\S+""", RegexOption.IGNORE_CASE)
-    private val PASSWORD_CLI = Regex("""(password\s+)\S+""", RegexOption.IGNORE_CASE)
+    private val PRV_KEY = Regex("""(set\s+prv\.key\s+)[^\r\n]*""", RegexOption.IGNORE_CASE)
+    private val PASSWORD_CLI = Regex("""(password\s+)[^\r\n]*""", RegexOption.IGNORE_CASE)
+    private val BRIDGE_SECRET = Regex("""(set\s+bridge\.secret\s+)[^\r\n]*""", RegexOption.IGNORE_CASE)
     private val LONG_HEX = Regex("""\b[0-9a-fA-F]{32,}\b""")
 
     /**
@@ -35,5 +36,6 @@ object LogRedaction {
     fun redactSecrets(message: String): String = message
         .replace(PRV_KEY) { "${it.groupValues[1]}[REDACTED]" }
         .replace(PASSWORD_CLI) { "${it.groupValues[1]}[REDACTED]" }
+        .replace(BRIDGE_SECRET) { "${it.groupValues[1]}[REDACTED]" }
         .replace(LONG_HEX, "[HEX-REDACTED]")
 }
