@@ -2,7 +2,9 @@
 
 MeshCore Vault for Android is an independent fork of [MeshCore Hardened by thatSFguy](https://github.com/thatSFguy/meshcore-mobile-app). Both clients encrypt message history. This fork changes what happens when the database key is unavailable: it preserves existing history and pauses the radio service so new messages cannot start a separate plaintext history on the phone. It also verifies encrypted upgrades before retiring the original database and keeps queued commands tied to the radio you selected.
 
-**[Compare the fork with upstream](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization#what-this-fork-changes)** · **[See the Android test results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)**
+**[Fork changelog](FORK_CHANGELOG.md)** · **[Compare with upstream](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization#what-this-fork-changes)** · **[Android test results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)**
+
+**Latest tested Android checkpoint · November 30, 2026** — Switching radios now cancels commands queued for the previous radio. The vault also preserves encrypted history when the phone’s screen PIN is changed or removed. [Read the fixes and compatibility results](FORK_CHANGELOG.md).
 
 The Android changes live on [`hardening/android-session-stabilization`](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization). The code on `main` is the upstream baseline. The overview and release links below describe the original project.
 
