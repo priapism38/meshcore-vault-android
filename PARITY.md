@@ -1,5 +1,7 @@
 # Feature parity vs the mainstream MeshCore Android app
 
+> Upstream baseline reference. For the Android fork’s current scope, tested behavior and security limits, see the [fork overview](README.md) and [Android security guide](https://github.com/priapism38/meshcore-vault-android/blob/hardening/android-upstream-0.11.7/docs/android-security.md).
+
 > **iOS:** this file measures the Android app against the mainstream client. What the iOS
 > port covers of it — and every decision taken while porting — is in
 > [`iosApp/README.md`](iosApp/README.md) and [`IOS_DECISIONS.md`](IOS_DECISIONS.md) (2026-11-17).

@@ -2,9 +2,15 @@
 
 These entries track changes made in this fork. Development checkpoints use commit IDs; a numbered Android release will have its own version, date, and [GitHub release notes](https://github.com/priapism38/meshcore-vault-android/releases). For changes inherited from MeshCore Hardened, see the [upstream changelog at the fork point](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0/CHANGELOG.md).
 
+## 2026-11-30 — Official firmware compatibility monitoring
+
+The weekly monitor now compares official MeshCore source changes against the reviewed companion firmware revision as well as tracking stable releases. It flags changes to the monitored protocol, command handling and transport files for compatibility review. [Monitor change](https://github.com/priapism38/meshcore-vault-android/commit/3f67e7e3ba7cdac8c251fa2eb2ffb75a139ff466) · [First verified run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46457035342)
+
 ## 2026-11-30 — Empty values in the Android secret vault
 
 The secret vault could encrypt an empty value and then reject its own 29-byte record as too short. It now accepts that exact length and verifies the authentication tag before returning the empty value. The regression test also checks that a truncated record and a modified tag are rejected. [Fix and test](https://github.com/priapism38/meshcore-vault-android/commit/ccd255d8d2cd686e3c4cad8efaa5c94e66904c21)
+
+Validation covered 415 Android unit tests, the debug APK and all six first-launch and upgrade emulator configurations. The Android 17 vault job passed on its second attempt. Its first attempt exceeded the 45-second limit in the storage-session lifecycle test. [Vault run and attempts](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621076) · [Compatibility matrix](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621459)
 
 ## 2026-11-30 — Repeater recovery and cancellable sign-in
 

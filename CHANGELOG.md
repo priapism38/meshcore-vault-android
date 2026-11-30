@@ -1,5 +1,7 @@
 # Changelog
 
+> This file records upstream MeshCore Hardened releases. The [fork changelog](https://github.com/priapism38/meshcore-vault-android/blob/main/FORK_CHANGELOG.md) covers Android hardening checkpoints and their test results.
+
 Release notes for MeshCore Hardened, newest first.
 
 This file is the source the GitHub release notes are built from — the release workflow

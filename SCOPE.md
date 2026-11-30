@@ -1,5 +1,7 @@
 # v1 Scope
 
+> Upstream baseline reference. For the Android fork’s current scope, tested behavior and security limits, see the [fork overview](README.md) and [Android security guide](https://github.com/priapism38/meshcore-vault-android/blob/hardening/android-upstream-0.11.7/docs/android-security.md).
+
 
 > **Scope policy update (2026-08-01).** The mainstream MeshCore Android app
 > (`com.liamcottle.meshcore.android`) is now the **floor** for this app's feature set:

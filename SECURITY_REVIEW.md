@@ -1,5 +1,7 @@
 # Security review — 2026-07-31
 
+> This is the original MeshCore Hardened review for the revisions named below. For the Android fork, see the [security design and evidence](https://github.com/priapism38/meshcore-vault-android/blob/hardening/android-upstream-0.11.7/docs/android-security.md) and [disclosure policy](SECURITY.md).
+
 Full-surface review of MeshCore Hardened at commit `31354e6`, covering the protocol/crypto
 layer (`shared/`) and the Android app layer (`androidApp/`). Two independent reviews were run, each
 adversarial and each required to report negative results (what was checked and found sound) as well
