@@ -131,6 +131,33 @@ test_class=io.github.thatsfguy.meshcore.android.storage.AndroidCompatibilityTest
 app_package=io.github.thatsfguy.meshcore.native.debug
 adb shell pm clear "$app_package" | grep -Fx Success
 run_instrumentation "$test_class#firstLaunchRealStorage" results-first-launch.txt
+if [[ "$screen_lock" == none ]]; then
+  adb shell locksettings set-pin 246810
+  adb shell locksettings verify --old 246810
+  adb shell input keyevent KEYCODE_WAKEUP
+  timeout 60s adb shell wm dismiss-keyguard
+  run_instrumentation "$test_class#retryFirstLaunchAfterHostAddsPin" results-fresh-pin-retry.txt pin
+  adb shell locksettings clear --old 246810
+  adb shell input keyevent KEYCODE_WAKEUP
+  timeout 60s adb shell wm dismiss-keyguard
+elif [[ "$expected_api" != 36.0 ]]; then
+  # Only isolated supported-PIN cells have opened encrypted history to retain.
+  run_instrumentation "$test_class#prepareHostCredentialTransition" results-credential-baseline.txt
+  adb shell locksettings set-pin --old 246810 135790
+  adb shell locksettings verify --old 135790
+  adb shell input keyevent KEYCODE_WAKEUP
+  timeout 60s adb shell wm dismiss-keyguard
+  run_instrumentation "$test_class#reopenAfterHostChangesPin" results-pin-change.txt
+  adb shell locksettings clear --old 135790
+  adb shell input keyevent KEYCODE_WAKEUP
+  timeout 60s adb shell wm dismiss-keyguard
+  run_instrumentation "$test_class#blockedAfterHostRemovesPin" results-pin-removal.txt none
+  # The next independent scenario clears data; no recovery claim is made.
+  adb shell locksettings set-pin 246810
+  adb shell locksettings verify --old 246810
+  adb shell input keyevent KEYCODE_WAKEUP
+  timeout 60s adb shell wm dismiss-keyguard
+fi
 adb shell pm clear "$app_package" | grep -Fx Success
 run_instrumentation "$test_class#plaintextV20UpgradeRealStorage" results-plaintext-v20.txt
 if [[ "$screen_lock" == none ]]; then

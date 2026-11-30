@@ -19,3 +19,15 @@ All six jobs passed their assertions. On 36.0 the public Keystore getter used to
 ## Support decision
 
 Use API 36.1 and 37.0 with a secure screen lock as the tested starting point for password-unlock development. Keep the runtime key-policy check. Retail handset Keystores, in-place Android OS updates, release signing and radio hardware need separate validation. These runs used synthetic histories in debug APKs and did not test user password unlocking or automatic locking.
+
+## Session-stabilization matrix requirements
+
+The matrix assertions now enforce the table's outcomes directly. The independent Keystore probe must agree: API 36.1 and 37.0 with a PIN must support encrypted opening; an observed probe failure cannot redefine those cells as successful blocked cases. API 36.0 with a PIN must report unavailable policy, and every no-credential cell must report an unconfigured screen lock.
+
+The upstream seed must return a 32-byte encryption key, persist only its legacy wrapper, and produce a database without the SQLite plaintext header before writing its upgrade marker. The replacement APK checks those preconditions again before testing the upgrade.
+
+Additional host phases retain app data across separate instrumentation processes: adding a PIN after a failed fresh launch, changing the PIN of a supported encrypted install while preserving history and its strict wrapper, and removing that PIN while requiring blocked storage and exact database-family and wrapper preservation. Credential changes occur only on the disposable CI emulator. The database is closed and fingerprinted before each credential transition. After removal, the next scenario clears app data; recovery of an existing key after adding a PIN again is not asserted.
+
+For the credential-transition fixture, `lock().await()` closes Room and durably denies the current app session. The test then explicitly restores only that fixture's app authorization through `FileStorageAuthorization`, verifies that this does not change database bytes or wrappers, and leaves the current in-memory owner locked. The next instrumentation process verifies the incoming durable permit before launching the Activity through the production cold-open path. This ensures PIN removal reaches and must fail the real device-lock policy rather than merely stopping at an app-session denial. No production authorization or key-policy code is changed by the fixture.
+
+These additional phases and stricter assertions require a new isolated matrix run. The linked historical run above does not establish that the new phases passed.

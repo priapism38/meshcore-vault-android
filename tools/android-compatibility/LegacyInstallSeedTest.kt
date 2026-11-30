@@ -18,6 +18,9 @@ class LegacyInstallSeedTest {
         val file = context.getDatabasePath("meshcore.db")
         assertFalse("Expected a new upstream install", file.exists())
         val key = runBlocking { DatabaseKey.passphrase(Preferences(context), KeystoreSecretVault()) }
+        assertTrue("The real upstream seed must have an encryption key; plaintext fallback is not an upgrade fixture", key != null && key.size == 32)
+        assertTrue("The upstream legacy wrapper must be persisted", Preferences(context).getSealed("db_passphrase") != null)
+        assertTrue("Upstream must not have the hardened wrapper", Preferences(context).getSealed("db_passphrase_device_v1") == null)
         val room = MeshCoreDatabase.get(context, key)
         try {
             val message = MessageEntity(
@@ -36,6 +39,9 @@ class LegacyInstallSeedTest {
             key?.fill(0)
         }
         assertTrue(file.length() > 16)
+        val header = ByteArray(16)
+        file.inputStream().use { assertEquals(16, it.read(header)) }
+        assertFalse("The real upstream seed must be encrypted", header.contentEquals("SQLite format 3\u0000".encodeToByteArray()))
         File(context.filesDir, "compat-upgrade-seed.txt").writeText("ccc6cd0")
     }
 }

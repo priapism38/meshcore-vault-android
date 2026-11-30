@@ -15,6 +15,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import io.github.thatsfguy.meshcore.android.AndroidStorage
+import io.github.thatsfguy.meshcore.android.FileStorageAuthorization
 import io.github.thatsfguy.meshcore.android.MainActivity
 import io.github.thatsfguy.meshcore.android.StorageOpenState
 import io.github.thatsfguy.meshcore.android.StorageReadiness
@@ -42,9 +43,10 @@ import org.junit.runner.RunWith
 /**
  * Host-owned compatibility matrix: use an untouched, unlocked emulator for each
  * API/screen-lock combination. Run each scenario in a new process with fresh app
- * data, except installedUpgradeRealStorage (install -r, retain upstream data) and
- * retryPlaintextV20AfterHostAddsPin (retain the failed no-lock upgrade's data).
- * Required instrumentation arguments: expectedApi=26|28|31|36.1, screenLock=none|pin.
+ * data, except installedUpgradeRealStorage (install -r, retain upstream data),
+ * the PIN retries (retain failed no-lock data), and host credential transitions
+ * (retain a supported encrypted install and its closed-database fingerprint).
+ * Required instrumentation arguments: expectedApi=36.0|36.1|37.0, screenLock=none|pin.
  * No test changes the screen lock, clears app storage, or deletes production keys.
  * Evidence is emitted to logcat and instrumentation status as MeshCoreCompat.
  */
@@ -60,6 +62,7 @@ class AndroidCompatibilityTest {
         context = ApplicationProvider.getApplicationContext()
         val args = InstrumentationRegistry.getArguments()
         val expectedApi = checkNotNull(args.getString("expectedApi")) { "Pass expectedApi from the host matrix" }
+        require(expectedApi in setOf("36.0", "36.1", "37.0")) { "Unsupported compatibility runtime: $expectedApi" }
         val screenLock = checkNotNull(args.getString("screenLock")) { "Pass screenLock=pin|none from the host matrix" }
         require(screenLock in setOf("pin", "none"))
         val version = expectedApi.split('.')
@@ -69,14 +72,24 @@ class AndroidCompatibilityTest {
             runCatching { Build::class.java.getMethod("getMinorSdkVersion", Int::class.javaPrimitiveType).invoke(null, it) as Int }
                 .getOrNull()
         }
-        if (version.size == 2) assertEquals("Unexpected minor API; SDK_INT_FULL=$full", version[1].toInt(), minor)
+        assertEquals("Unexpected SDK_INT_FULL", version[0].toInt() * 100_000 + version[1].toInt(), full)
+        assertEquals("Unexpected minor API; SDK_INT_FULL=$full", version[1].toInt(), minor)
         val lock = AndroidDatabaseDeviceLock(context)
         record("device api=${Build.VERSION.SDK_INT} full=$full minor=$minor release=${Build.VERSION.RELEASE} " +
             "model=${Build.MODEL} fingerprint=${Build.FINGERPRINT} secure=${lock.secure} locked=${lock.locked} " +
             "hostScreenLock=$screenLock")
         assertEquals("Host lock configuration does not match actual device", screenLock == "pin", lock.secure)
         assertFalse("The host must unlock the emulator before instrumentation", lock.locked)
-        policy = observePolicy(lock.secure)
+        // Fixed contract: an unexpected policy regression must fail CI rather
+        // than silently turn a supported cell into an expected blocked result.
+        val expectedFailure = when {
+            screenLock == "none" -> StorageFailureReason.DEVICE_LOCK_NOT_CONFIGURED
+            expectedApi == "36.0" -> StorageFailureReason.DEVICE_LOCK_POLICY_UNAVAILABLE
+            else -> null
+        }
+        val observed = observePolicy(lock.secure)
+        assertEquals("Runtime Keystore policy differs from the compatibility contract", expectedFailure, observed.failure)
+        policy = PolicyObservation(expectedFailure)
     }
 
     @Test fun firstLaunchRealStorage() = runBlocking {
@@ -93,6 +106,100 @@ class AndroidCompatibilityTest {
             assertFalse(DatabaseKey.hasWrapper(Preferences(context)))
             SIDECARS.forEach { assertFalse(File(context.getDatabasePath(DB_NAME).path + it).exists()) }
             record("firstLaunch failClosed=true noDatabase=true noWrapper=true")
+            File(context.filesDir, FRESH_RETRY_EVIDENCE).writeText("blocked-without-storage")
+        }
+    }
+
+    /** Host retains the failed fresh launch's sandbox and adds a PIN between processes. */
+    @Test fun retryFirstLaunchAfterHostAddsPin() = runBlocking {
+        assertTrue("Host must add and unlock a PIN before this phase", AndroidDatabaseDeviceLock(context).secure)
+        assertEquals("Run the no-PIN fresh launch first without clearing its data", "blocked-without-storage",
+            File(context.filesDir, FRESH_RETRY_EVIDENCE).readText())
+        requireFreshStorage()
+        launchAndCheck { database ->
+            assertTrue(texts(database).isEmpty())
+            database.messages().insert(message("fresh launch persisted history"))
+            assertEquals(listOf("fresh launch persisted history"), texts(database))
+        }
+        if (policy.failure != null) {
+            assertTrue(databaseFiles().isEmpty())
+            assertFalse(DatabaseKey.hasWrapper(Preferences(context)))
+        }
+    }
+
+    @Test fun prepareHostCredentialTransition() = runBlocking {
+        assertNull("Credential transitions require a supported PIN cell", policy.failure)
+        launchAndCheck { database -> assertEquals(listOf("fresh launch persisted history"), texts(database)) }
+        saveCredentialTransitionEvidence()
+    }
+
+    @Test fun reopenAfterHostChangesPin() = runBlocking {
+        assertNull("Changed PIN must retain supported key policy", policy.failure)
+        val before = requireCredentialTransitionEvidence()
+        launchAndCheck { database -> assertEquals(listOf("fresh launch persisted history"), texts(database)) }
+        assertWrapperEvidence(before)
+        saveCredentialTransitionEvidence()
+        record("pinChange historyPreserved=true wrappersPreserved=true")
+    }
+
+    @Test fun blockedAfterHostRemovesPin() = runBlocking {
+        assertEquals(StorageFailureReason.DEVICE_LOCK_NOT_CONFIGURED, policy.failure)
+        val evidence = requireCredentialTransitionEvidence()
+        val before = databaseFiles()
+        launchAndCheck { fail("Removed PIN unexpectedly opened storage") }
+        assertFilesEqual(before)
+        assertWrapperEvidence(evidence)
+        record("pinRemoval failClosed=true exactFilesPreserved=true wrappersPreserved=true")
+    }
+
+    private suspend fun saveCredentialTransitionEvidence() {
+        val storage = AndroidStorage.get(context)
+        val opened = storage.state.value as StorageOpenState.Ready<MeshCoreDatabase>
+        storage.lock().await()
+        assertEquals(StorageOpenState.Locked, storage.state.value)
+        assertFalse("The transition baseline must revoke its old session", opened.value.active)
+        assertFalse("The transition baseline must close Room before fingerprinting", opened.value.value.isOpen)
+        val files = databaseFiles()
+        val wrappers = wrapperSnapshot()
+        val authorization = FileStorageAuthorization(context.noBackupFilesDir)
+        assertFalse("Closing the fixture session must persist denial", authorization.isAuthorized())
+        // lock() is used only to close this test-owned session cleanly. Restore
+        // its app authorization explicitly, without unlock() reopening storage
+        // before the host changes credentials. The current owner stays revoked;
+        // the next process must take the normal cold-open path and enforce the
+        // real Keystore/device-lock policy independently of this fixture permit.
+        authorization.authorize()
+        assertTrue(authorization.isAuthorized())
+        assertFilesEqual(files)
+        assertEquals("Fixture authorization changed a key wrapper", wrappers, wrapperSnapshot())
+        File(context.filesDir, CREDENTIAL_EVIDENCE).writeText(JSONObject().apply {
+            put("files", fileEvidence(files))
+            put("wrappers", JSONObject(wrappers))
+            put("appAuthorized", true)
+        }.toString())
+        record("credentialBaseline closed=true appAuthorized=true currentOwnerLocked=true")
+    }
+
+    private fun requireCredentialTransitionEvidence(): JSONObject {
+        val marker = File(context.filesDir, CREDENTIAL_EVIDENCE)
+        assertTrue("Run the host credential baseline without clearing app data", marker.isFile)
+        return JSONObject(marker.readText()).also {
+            assertTrue("The fixture must authorize the next cold process", it.getBoolean("appAuthorized"))
+            assertTrue("The durable fixture permit must survive the host transition",
+                File(context.noBackupFilesDir, "storage-session/authorized").isFile)
+            assertTrue("The next cold process must reach the real storage policy",
+                FileStorageAuthorization(context.noBackupFilesDir).isAuthorized())
+            assertEquals("History changed during the host credential transition", it.getString("files"), fileEvidence(databaseFiles()))
+            assertWrapperEvidence(it)
+            record("credentialTransition incomingAppAuthorized=true expectedStorage=${policy.failure?.name ?: "Ready"}")
+        }
+    }
+
+    private fun assertWrapperEvidence(evidence: JSONObject) {
+        val wrappers = evidence.getJSONObject("wrappers")
+        wrapperSnapshot().forEach { (key, value) ->
+            assertEquals("Wrapper changed during the host credential transition: $key",
+                if (wrappers.isNull(key)) null else wrappers.getString(key), value)
         }
     }
 
@@ -122,6 +229,9 @@ class AndroidCompatibilityTest {
         assertTrue("Upstream database missing", context.getDatabasePath(DB_NAME).isFile)
         val before = databaseFiles()
         val wrappers = wrapperSnapshot()
+        assertFalse("Installed upgrade requires an encrypted upstream seed", DatabaseKey.isPlaintextDatabase(context.getDatabasePath(DB_NAME)))
+        assertNotNull("Installed upgrade requires the real upstream legacy wrapper", wrappers[DatabaseKey.LEGACY_PREF_KEY])
+        assertNull("Upstream seed unexpectedly contains a hardened wrapper", wrappers[DatabaseKey.PREF_KEY])
         record("scenario=installedUpgradeRealStorage upstream=ccc6cd0 " +
             "plaintextBefore=${DatabaseKey.isPlaintextDatabase(context.getDatabasePath(DB_NAME))} " +
             "legacyWrapperBefore=${wrappers[DatabaseKey.LEGACY_PREF_KEY] != null} " +
@@ -374,6 +484,8 @@ class AndroidCompatibilityTest {
     private companion object {
         const val DB_NAME = "meshcore.db"
         const val RETRY_EVIDENCE = "compat-plaintext-before-pin.txt"
+        const val FRESH_RETRY_EVIDENCE = "compat-fresh-before-pin.txt"
+        const val CREDENTIAL_EVIDENCE = "compat-credential-transition.json"
         val SIDECARS = listOf("-wal", "-shm", "-journal")
         val PLAINTEXT_HISTORY = listOf("upstream v20 main-file history", "upstream v20 WAL-only history")
     }
