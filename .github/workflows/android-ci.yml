@@ -85,10 +85,12 @@ jobs:
           package=io.github.thatsfguy.meshcore.android
           adb install -t androidApp/build/outputs/apk/debug/androidApp-debug.apk
           adb install -t androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk
+          adb shell am wait-for-broadcast-idle
           adb shell am instrument -w -r -e class "$package.storage.EncryptedDatabaseTest,$package.storage.DatabaseKeyPolicyTest,$package.StorageLifecycleTest" \
             io.github.thatsfguy.meshcore.native.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/vault-results.txt"
           if ! grep -Eq '^OK \([1-9][0-9]* tests\)' "$RUNNER_TEMP/vault-results.txt"; then
-            adb logcat -b crash -d
+            adb shell dumpsys activity exit-info io.github.thatsfguy.meshcore.native.debug
+            adb logcat -b all -d > "$RUNNER_TEMP/vault-logcat.txt"
             exit 1
           fi
 
@@ -114,5 +116,6 @@ jobs:
             shared/build/reports/tests/
             androidApp/build/reports/tests/
             ${{ runner.temp }}/vault-results.txt
+            ${{ runner.temp }}/vault-logcat.txt
             ${{ runner.temp }}/vault-emulator.log
           if-no-files-found: ignore
