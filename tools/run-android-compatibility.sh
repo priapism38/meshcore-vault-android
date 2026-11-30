@@ -52,7 +52,7 @@ PY
 
 "$tools/sdkmanager" 'emulator' 'platform-tools' "$image"
 adb version
-"$ANDROID_HOME/emulator/emulator" -version
+grep '^Pkg.Revision' "$ANDROID_HOME/emulator/source.properties"
 adb kill-server
 if [[ ! -s "$ADB_VENDOR_KEYS" ]]; then adb keygen "$ADB_VENDOR_KEYS"; fi
 adb start-server
