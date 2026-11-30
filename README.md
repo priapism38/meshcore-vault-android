@@ -1,4 +1,12 @@
-# MeshCore Hardened (MCH) — private off-grid LoRa messaging for Android
+# MeshCore Vault for Android
+
+MeshCore Vault for Android is an independent fork of [MeshCore Hardened by thatSFguy](https://github.com/thatSFguy/meshcore-mobile-app). Both clients encrypt message history. This fork changes what happens when the database key is unavailable: it preserves existing history and pauses the radio service so new messages cannot start a separate plaintext history on the phone. It also verifies encrypted upgrades before retiring the original database and keeps queued commands tied to the radio you selected.
+
+**[Compare the fork with upstream](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization#what-this-fork-changes)** · **[See the Android test results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)**
+
+The Android changes live on [`hardening/android-session-stabilization`](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization). The code on `main` is the upstream baseline. The overview and release links below describe the original project.
+
+## Upstream project: MeshCore Hardened (MCH)
 
 *An independent, open-source [MeshCore](https://meshcore.co.uk/) client for Android. Text people
 over LoRa radio with no cell service, no internet, no accounts and no servers — on a phone that
