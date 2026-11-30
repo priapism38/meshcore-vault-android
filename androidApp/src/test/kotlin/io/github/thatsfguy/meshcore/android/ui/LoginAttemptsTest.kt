@@ -22,6 +22,7 @@ class LoginAttemptsTest {
         val key = "same-peer"
         val cleanupEntered = CompletableDeferred<Unit>()
         val releaseCleanup = CompletableDeferred<Unit>()
+        var oldCleanupFinished = false
         val first = launch(start = CoroutineStart.UNDISPATCHED) {
             val owner = currentCoroutineContext().job
             attempts.start(key, owner)
@@ -33,6 +34,7 @@ class LoginAttemptsTest {
                     releaseCleanup.await()
                 }
                 attempts.finish(key, owner)
+                oldCleanupFinished = true
             }
         }
         assertEquals(setOf(key), attempts.inFlight.value)
@@ -51,6 +53,7 @@ class LoginAttemptsTest {
         }
         releaseCleanup.complete(Unit)
         first.join()
+        assertTrue(oldCleanupFinished, "the stale cleanup actually ran after the restart")
         assertEquals(setOf(key), attempts.inFlight.value, "the first attempt's late finally must leave the new login busy")
         assertTrue(next.isActive)
         next.cancelAndJoin()
