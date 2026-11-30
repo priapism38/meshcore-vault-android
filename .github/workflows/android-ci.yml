@@ -58,7 +58,10 @@ jobs:
           "$tools/sdkmanager" 'emulator' 'platform-tools' "$image"
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb version
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/vault-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
           "$tools/avdmanager" create avd --name vault --package "$image" <<< no
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx vault
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -avd vault -port 5554 -no-window -no-audio -no-snapshot -no-boot-anim -gpu software > "$RUNNER_TEMP/vault-emulator.log" 2>&1 &
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
