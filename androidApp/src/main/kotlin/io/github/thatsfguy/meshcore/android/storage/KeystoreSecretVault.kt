@@ -12,9 +12,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Android Keystore-backed [SecretVault]. Wraps the MeshCore
- * identity private keys with an AES-256-GCM key that lives in the
- * TEE (or StrongBox where available); the key bytes never leave
- * secure hardware and cannot be cloned to another device.
+ * identity private keys with a non-exportable Android Keystore AES key.
  *
  * Audit reference: 2026-05-13 HIGH-1 follow-up.
  *
@@ -26,14 +24,9 @@ import javax.crypto.spec.GCMParameterSpec
  * - **Key residency**: stored under the alias
  *   [KEY_ALIAS] inside the device's Android Keystore. With
  *   `setIsStrongBoxBacked(true)` requested where the device
- *   supports it (Pixel 3+, Galaxy S20+, etc.); falls back to the
- *   TEE on older / cheaper hardware. Either way the raw key bytes
- *   are non-extractable.
- * - **Authorisation**: `setUnlockedDeviceRequired(true)` (API 28+).
- *   The key is usable only while the device is unlocked. A
- *   forensic kit imaging a powered-on-but-locked phone cannot
- *   decrypt the rows. No per-decrypt biometric prompt — the UX
- *   is identical to pre-vault behaviour.
+ *   supports it. The fallback uses the device's default Keystore provider.
+ * - **Authorisation**: the first two tiers request unlocked-device use
+ *   on API 28+. The compatibility tier omits that restriction.
  * - **Invalidation**: on biometric enrollment changes the Keystore
  *   may invalidate this key (see `setInvalidatedByBiometricEnrollment`
  *   default behaviour). When that happens [unseal] throws — callers
@@ -53,18 +46,15 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * ## Lifecycle
  *
- * The wrapping key is created on first [seal] call (lazy). Once
- * created it persists across app reinstalls iff the app's package
- * signature matches (Android Keystore keys are scoped to the
- * package + signing key). A fresh install with a different signing
- * key cannot decrypt rows sealed by a previous install — same
- * shape as a backup passphrase: if you lose the key, you lose
- * what it sealed.
+ * The first [seal] creates the wrapping key. All vault instances in the
+ * process share the same alias and serialize its creation. An in-place
+ * app update can keep using it. Uninstalling the app removes its key.
  */
-class KeystoreSecretVault : SecretVault {
+class KeystoreSecretVault internal constructor(private val keys: IdentityWrappingKeys) : SecretVault {
+    constructor() : this(AndroidIdentityWrappingKeys)
 
     override suspend fun seal(plaintext: ByteArray): ByteArray {
-        val key = getOrCreateKey()
+        val key = synchronized(keyCreationLock) { keys.load() ?: keys.generate() }
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -91,7 +81,7 @@ class KeystoreSecretVault : SecretVault {
         val iv = sealed.copyOfRange(1, 1 + ivLen)
         val ct = sealed.copyOfRange(1 + ivLen, sealed.size)
 
-        val key = getKeyOrNull()
+        val key = keys.load()
             ?: error(
                 "Android Keystore alias '$KEY_ALIAS' missing — was the key " +
                 "invalidated (biometric enrollment, device wipe)? Anything " +
@@ -102,8 +92,29 @@ class KeystoreSecretVault : SecretVault {
         return cipher.doFinal(ct)
     }
 
+    companion object {
+        // Service and backup operations may seal concurrently through separate vaults.
+        private val keyCreationLock = Any()
+        val lastAchievedTier: Int get() = AndroidIdentityWrappingKeys.lastAchievedTier
+        const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        const val KEY_ALIAS = "io.github.thatsfguy.meshcore.secret-vault.v1"
+        const val TRANSFORM = "AES/GCM/NoPadding"
+        const val IV_LEN = 12
+        const val GCM_TAG_LEN = 128
+    }
+}
+
+internal interface IdentityWrappingKeys {
+    fun load(): SecretKey?
+    fun generate(): SecretKey
+}
+
+private object AndroidIdentityWrappingKeys : IdentityWrappingKeys {
+    @Volatile var lastAchievedTier: Int = -1
+        private set
+
     /**
-     * Generate (or load) the AES-256 wrapping key with a progressive
+     * Generate the AES-256 wrapping key with a progressive
      * fallback chain. Different Samsung / OnePlus / Pixel firmware
      * versions reject different combinations of `KeyGenParameterSpec`
      * options at `kg.init(spec)` time, and the failure mode is
@@ -131,9 +142,7 @@ class KeystoreSecretVault : SecretVault {
      * simply DOES NOT STORE the secret — there is no plaintext
      * fallback, by design.
      */
-    private fun getOrCreateKey(): SecretKey {
-        getKeyOrNull()?.let { return it }
-
+    override fun generate(): SecretKey {
         val tiers = mutableListOf<KeyGenParameterSpec.Builder.() -> Unit>()
         // Tier 1: full strict spec. StrongBox + unlocked-device-required.
         tiers += {
@@ -166,9 +175,9 @@ class KeystoreSecretVault : SecretVault {
 
         var lastError: Throwable? = null
         for ((tierIndex, tierConfig) in tiers.withIndex()) {
-            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KeystoreSecretVault.KEYSTORE_PROVIDER)
             val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                KeystoreSecretVault.KEY_ALIAS,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -224,25 +233,9 @@ class KeystoreSecretVault : SecretVault {
         )
     }
 
-    private fun getKeyOrNull(): SecretKey? {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        return ks.getKey(KEY_ALIAS, null) as? SecretKey
-    }
-
-    companion object {
-        /** 0-based index of the KeyGenParameterSpec tier the current key was
-         *  created at (0/1 = setUnlockedDeviceRequired active, 2 = minimal /
-         *  no locked-device protection, -1 = not yet created this process).
-         *  Exposed so a security-status UI can surface the degraded case
-         *  (audit L9); also logged at creation time. */
-        @Volatile var lastAchievedTier: Int = -1
-            private set
-
-        const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-        const val KEY_ALIAS = "io.github.thatsfguy.meshcore.secret-vault.v1"
-        const val TRANSFORM = "AES/GCM/NoPadding"
-        const val IV_LEN = 12       // GCM standard
-        const val GCM_TAG_LEN = 128  // bits
+    override fun load(): SecretKey? {
+        val ks = KeyStore.getInstance(KeystoreSecretVault.KEYSTORE_PROVIDER).apply { load(null) }
+        return ks.getKey(KeystoreSecretVault.KEY_ALIAS, null) as? SecretKey
     }
 }
 
