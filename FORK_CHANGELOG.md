@@ -2,6 +2,20 @@
 
 These entries track changes made in this fork. Development checkpoints use commit IDs; a numbered Android release will have its own version, date, and [GitHub release notes](https://github.com/priapism38/meshcore-vault-android/releases). For changes inherited from MeshCore Hardened, see the [upstream changelog at the fork point](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0/CHANGELOG.md).
 
+## 2026-11-30 — Android security review and stabilization
+
+The storage review followed a message from the original database through an interrupted upgrade. A committed message can still be in SQLite's write-ahead log, so migration copies the database and its sidecar files together. The app checks the encrypted copy's integrity, schema and table counts before retiring the originals. If a key fails to open existing history, the app preserves the files and holds background radio access until storage is ready. [Database recovery changes](https://github.com/priapism38/meshcore-vault-android/commit/51c660f) · [Migration details and test coverage](https://github.com/priapism38/meshcore-vault-android/blob/ffb79a3/docs/android-security.md#plaintext-migration-and-crash-recovery)
+
+The latest checkpoint adds the following protections. [Implementation and regression tests](https://github.com/priapism38/meshcore-vault-android/commit/5fa737a)
+
+- **First launch.** The app finishes writing its storage permit before publishing it. An interrupted first launch can retry safely. An established session with a missing permit stays locked.
+- **Repeater sign-in.** A delayed radio reply can no longer validate a changed password after a reconnect or service restart. The app records public radio identities and unanswered request counts. If a reply never arrives, that repeater's sign-in can stay blocked indefinitely.
+- **Configuration backups.** Each restore owns and clears its temporary channel keys. Backup operations run one at a time. Import limits the size of the encrypted section and the work a file can request to check its passphrase. That work is cancellable and runs off the screen's main thread.
+- **Radio console privacy.** Values returned by radio queries remain visible during use and are excluded from saved message history. Diagnostic redaction also covers multiword passwords and bridge secrets.
+- **Build and release checks.** Gradle verifies dependency checksums. The release workflow runs tests before loading its signing key, checks the APK and app bundle signatures, and gives publishing permission only to the job that uploads the verified files.
+
+Local validation passed 2,119 shared tests and 433 Android unit tests. At checkpoint `ffb79a3`, GitHub built the debug APK, passed the Android 17 vault tests with 16 KB pages, and passed all six first-launch and upgrade checks across Android 36.0, 36.1 and 37.0 with and without a PIN. [Build and vault results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46477103659) · [Six emulator results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46477103593)
+
 ## 2026-11-30 — Official firmware compatibility monitoring
 
 The weekly monitor now compares official MeshCore source changes against the reviewed companion firmware revision as well as tracking stable releases. It flags changes to the monitored protocol, command handling and transport files for compatibility review. [Monitor change](https://github.com/priapism38/meshcore-vault-android/commit/3f67e7e3ba7cdac8c251fa2eb2ffb75a139ff466) · [First verified run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46457035342)
