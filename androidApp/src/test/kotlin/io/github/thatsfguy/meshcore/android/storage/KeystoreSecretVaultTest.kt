@@ -11,10 +11,24 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 class KeystoreSecretVaultTest {
+    @Test fun emptySecretRoundTripsAndStillRequiresAnIntactAuthenticationTag() = runBlocking<Unit> {
+        val keys = object : IdentityWrappingKeys {
+            override fun load(): SecretKey = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
+            override fun generate(): SecretKey = error("Expected the existing key")
+        }
+        val sealed = KeystoreSecretVault(keys).seal(byteArrayOf())
+        val reopened = KeystoreSecretVault(keys)
+        assertContentEquals(byteArrayOf(), reopened.unseal(sealed))
+        assertFailsWith<IllegalArgumentException> { reopened.unseal(sealed.copyOf(sealed.size - 1)) }
+        sealed[sealed.lastIndex] = (sealed.last().toInt() xor 1).toByte()
+        assertFailsWith<javax.crypto.AEADBadTagException> { reopened.unseal(sealed) }
+    }
+
     @Test fun concurrentFirstSealsShareOnePersistentKeyAcrossVaultInstances() {
         val firstGenerating = CountDownLatch(1)
         val releaseFirst = CountDownLatch(1)

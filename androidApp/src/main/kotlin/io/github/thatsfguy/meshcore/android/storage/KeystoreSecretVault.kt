@@ -71,7 +71,7 @@ class KeystoreSecretVault internal constructor(private val keys: IdentityWrappin
     }
 
     override suspend fun unseal(sealed: ByteArray): ByteArray {
-        require(sealed.size > 1 + IV_LEN + GCM_TAG_LEN / 8) {
+        require(sealed.size >= 1 + IV_LEN + GCM_TAG_LEN / 8) {
             "Sealed blob too short: ${sealed.size} bytes"
         }
         val ivLen = sealed[0].toInt() and 0xFF
