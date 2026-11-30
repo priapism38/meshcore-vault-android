@@ -2,17 +2,17 @@
 
 MeshCore Vault for Android is an independent fork of [MeshCore Hardened by thatSFguy](https://github.com/thatSFguy/meshcore-mobile-app). Both clients encrypt message history. This fork changes what happens when the database key is unavailable: it preserves existing history and pauses the radio service so new messages cannot start a separate plaintext history on the phone. It also verifies encrypted upgrades before retiring the original database and keeps queued commands tied to the radio you selected.
 
-**[Fork changelog](FORK_CHANGELOG.md)** · **[Compare with upstream](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization#what-this-fork-changes)** · **[Android test results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)**
+**[Fork changelog](FORK_CHANGELOG.md)** · **[Compare with upstream](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-upstream-0.11.7#what-this-fork-changes)** · **[Android test results](https://github.com/priapism38/meshcore-vault-android/actions/runs/46447333582)**
 
-**Latest tested Android checkpoint · November 30, 2026** — Switching radios now cancels commands queued for the previous radio. The vault also preserves encrypted history when the phone’s screen PIN is changed or removed. [Read the fixes and compatibility results](FORK_CHANGELOG.md).
+**Latest tested Android checkpoint · November 30, 2026** — The Android branch includes MeshCore Hardened 0.11.7. A stalled repeater request can recover without resending its saved password, and switching radios cancels retries bound to the previous connection. [Read the fixes and compatibility results](FORK_CHANGELOG.md).
 
-The Android changes live on [`hardening/android-session-stabilization`](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-session-stabilization). The code on `main` is the upstream baseline. The overview and release links below describe the original project.
+The Android changes live on [`hardening/android-upstream-0.11.7`](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-upstream-0.11.7). The code on `main` is the upstream baseline. The overview and release links below describe the original project.
 
 ### How we follow MeshCore updates
 
 The [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) runs weekly and can also be started before a release. It compares [MeshCore Hardened](https://github.com/thatSFguy/meshcore-mobile-app) with the Android revision and release we last reviewed. It also checks [official MeshCore companion firmware releases](https://github.com/meshcore-dev/MeshCore/releases) for changes that might affect how the phone talks to a radio.
 
-We review Android fixes on a hardening branch, run the shared and Android tests, and check vault behavior on emulators before listing a tested update in the [fork changelog](FORK_CHANGELOG.md). Firmware releases prompt a compatibility review. For example, companion firmware 1.18.0 added a command line for companion radios. Support for that feature is a separate development decision.
+A green check means both sources match the last reviewed versions. Open a failed run's summary to see whether an upstream changed or GitHub could not complete the comparison. We review Android fixes on a hardening branch, run the shared and Android tests, and check vault behavior on emulators before listing a tested update in the [fork changelog](FORK_CHANGELOG.md). Firmware releases prompt a compatibility review. For example, companion firmware 1.18.0 added a command line for companion radios. Support for that feature is a separate development decision.
 
 ## Upstream project: MeshCore Hardened (MCH)
 
