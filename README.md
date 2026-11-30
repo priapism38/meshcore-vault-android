@@ -1,5 +1,9 @@
 # MeshCore Vault for Android
 
+**[Download the latest tested Android APK](https://github.com/priapism38/meshcore-vault-android/actions/runs/46477103659/artifacts/15405599968)**
+
+Sign in to GitHub, download the ZIP, then extract it and open the APK on your Android phone. This debug build passed [Android CI](https://github.com/priapism38/meshcore-vault-android/actions/runs/46477103659) and [all six emulator checks](https://github.com/priapism38/meshcore-vault-android/actions/runs/46477103593). GitHub keeps this download until December 7, 2026.
+
 MeshCore Vault is an Android-focused MeshCore project for off-grid messaging with careful phone-side storage and recovery. It is built from [MeshCore Hardened by thatSFguy](https://github.com/thatSFguy/meshcore-mobile-app) and connects to radios running the [official MeshCore firmware](https://github.com/meshcore-dev/MeshCore). The project does not operate an account service, message server or cloud backend.
 
 **[Project changelog](FORK_CHANGELOG.md)** · **[Current Android work](https://github.com/priapism38/meshcore-vault-android/tree/hardening/android-upstream-0.11.7)** · **[Android test evidence](https://github.com/priapism38/meshcore-vault-android/actions/runs/46450621459)**
