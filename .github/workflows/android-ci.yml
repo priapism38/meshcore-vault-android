@@ -1,13 +1,10 @@
 name: Android CI
 
-# Builds the debug APK + runs all unit tests on every push and pull
-# request to main. The APK is uploaded as a workflow artifact so it can
-# be sideloaded without tagging a release. Pattern carried over from
-# reticulum-mobile-app's android-ci.yml (same toolchain pins).
+# Select a hardening branch in Run workflow to also check the Android vault.
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'hardening/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -49,6 +46,31 @@ jobs:
       - name: Assemble debug APK
         run: ./gradlew :androidApp:assembleDebug
 
+      - name: Run vault tests on an Android 17 emulator
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/hardening/')
+        timeout-minutes: 35
+        env:
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          set -euo pipefail
+          image='system-images;android-37.1;google_apis_playstore_ps16k;x86_64'
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" 'emulator' 'platform-tools' "$image"
+          "$tools/avdmanager" create avd --name vault --package "$image" <<< no
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -avd vault -port 5554 -no-window -no-audio -no-snapshot -no-boot-anim -gpu software > "$RUNNER_TEMP/vault-emulator.log" 2>&1 &
+          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 5m adb wait-for-device
+          timeout 8m bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 3; done'
+          test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb shell locksettings set-pin 246810
+          adb shell svc power stayon true
+          package=io.github.thatsfguy.meshcore.android
+          ./gradlew :androidApp:connectedDebugAndroidTest \
+            "-Pandroid.testInstrumentationRunnerArguments.class=$package.storage.EncryptedDatabaseTest,$package.storage.DatabaseKeyPolicyTest,$package.StorageLifecycleTest"
+
       - name: Upload debug APK
         # Non-fatal: account-level artifact-storage quota exhaustion
         # (hit on the very first run — shared with the other repos'
@@ -70,4 +92,7 @@ jobs:
           path: |
             shared/build/reports/tests/
             androidApp/build/reports/tests/
+            androidApp/build/reports/androidTests/
+            androidApp/build/outputs/androidTest-results/
+            ${{ runner.temp }}/vault-emulator.log
           if-no-files-found: ignore
