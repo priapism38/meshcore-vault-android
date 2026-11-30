@@ -1,6 +1,6 @@
 # Android vault compatibility
 
-API 36.1 was the earliest tested runtime that opened the hardened vault. API 37.0 also opened it. Both required a secure screen lock. The APK installation minimum is API 26. All six emulator configurations passed at checkpoint `941c1e8`. [Session-stabilization test run](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46382430870)
+API 36.1 was the earliest tested runtime that opened the hardened vault. API 37.0 also opened it. Both required a secure screen lock. The APK installation minimum is API 26. All six emulator configurations passed at checkpoint `941c1e8`. [Session-stabilization test run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)
 
 | Android API | First launch with PIN | Plaintext v20 upgrade with PIN | Installed upstream upgrade with PIN | Without a screen lock, all three paths | Add PIN and retry retained v20 history |
 | --- | --- | --- | --- | --- | --- |
@@ -36,4 +36,4 @@ For the credential-transition fixture, `lock().await()` closes Room and durably 
 | Change the PIN on an existing encrypted installation | On 36.1 and 37.0 the next process reopened the original messages with the same key wrapper. |
 | Remove the PIN from that installation | On 36.1 and 37.0 the next process refused access and preserved the database files and wrappers byte for byte. |
 
-Physical Samsung handset behavior and connections to a real radio still need field testing. The [earlier compatibility run](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46372874762) records the baseline before the credential-change checks were added.
+Physical Samsung handset behavior and connections to a real radio still need field testing. The [earlier compatibility run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46372874762) records the baseline before the credential-change checks were added.

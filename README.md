@@ -1,4 +1,6 @@
-# MeshCore Hardened — Android security fork
+# MeshCore Vault for Android
+
+[![Android CI for this fork](https://github.com/priapism38/meshcore-vault-android/actions/workflows/android-ci.yml/badge.svg?branch=hardening%2Fandroid-session-stabilization)](https://github.com/priapism38/meshcore-vault-android/actions/workflows/android-ci.yml?query=branch%3Ahardening%2Fandroid-session-stabilization)
 
 This fork builds on [thatSFguy’s MeshCore Android client](https://github.com/thatSFguy/meshcore-mobile-app) and its existing SQLCipher storage. The debug app installs on its own. You can open it and finish setup offline. Sending messages over LoRa requires a MeshCore companion radio.
 
@@ -15,11 +17,11 @@ Both versions use SQLCipher and Android Keystore. The biggest difference shows u
 
 The fork also clears posted message previews when it revokes access to encrypted storage. That includes previews Android retained after an earlier app process stopped.
 
-**How we checked:** The upgrade tests used both an upstream installation with encrypted history and a plaintext v20 fixture with one message present only in the write-ahead log. On supported configurations, both fixture messages survived conversion. Removing the screen PIN blocked access and preserved the encrypted files and saved key wrapper byte for byte. [Six-configuration test run](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46382430870)
+**How we checked:** The upgrade tests used both an upstream installation with encrypted history and a plaintext v20 fixture with one message present only in the write-ahead log. On supported configurations, both fixture messages survived conversion. Removing the screen PIN blocked access and preserved the encrypted files and saved key wrapper byte for byte. [Six-configuration test run](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430870)
 
-The comparison covers [upstream commit `ccc6cd0`](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0d3a48e670d66d36da4ce34130a2dcab1d/androidApp/src/main/kotlin/io/github/thatsfguy/meshcore/android/storage/MeshCoreDatabase.kt) through [this fork’s tested checkpoint](https://github.com/priapism38/meshcore-mobile-app/compare/ccc6cd0...941c1e8).
+The comparison covers [upstream commit `ccc6cd0`](https://github.com/thatSFguy/meshcore-mobile-app/blob/ccc6cd0d3a48e670d66d36da4ce34130a2dcab1d/androidApp/src/main/kotlin/io/github/thatsfguy/meshcore/android/storage/MeshCoreDatabase.kt) through [this fork’s tested checkpoint](https://github.com/priapism38/meshcore-vault-android/compare/ccc6cd0...941c1e8).
 
-The [Android debug build](https://github.com/priapism38/meshcore-mobile-app/actions/runs/46382430942) at checkpoint [`941c1e8`](https://github.com/priapism38/meshcore-mobile-app/commit/941c1e875078da09aa6bfb31ce69063959aec2e0) passed first-launch and upgrade tests on API 36.1 and 37.0 emulators with a PIN. API 36.0 refused access even with a PIN. See the [compatibility results](docs/android-vault-compatibility.md) before installing.
+The [Android debug build](https://github.com/priapism38/meshcore-vault-android/actions/runs/46382430942) at checkpoint [`941c1e8`](https://github.com/priapism38/meshcore-vault-android/commit/941c1e875078da09aa6bfb31ce69063959aec2e0) passed first-launch and upgrade tests on API 36.1 and 37.0 emulators with a PIN. API 36.0 refused access even with a PIN. See the [compatibility results](docs/android-vault-compatibility.md) before installing.
 
 This work protects data on the phone. An independent app password and automatic locking are planned. The fork retains the upstream radio protocol and has not added forward secrecy.
 
@@ -352,8 +354,8 @@ connections you have to ask for, and secrets in the Keystore.
 ## Build from source
 
 ```bash
-git clone https://github.com/priapism38/meshcore-mobile-app
-cd meshcore-mobile-app
+git clone --branch hardening/android-session-stabilization https://github.com/priapism38/meshcore-vault-android
+cd meshcore-vault-android
 echo "sdk.dir=/path/to/android/sdk" > local.properties
 ./gradlew :shared:testAndroidHostTest :androidApp:testDebugUnitTest   # tests
 ./gradlew :androidApp:assembleDebug                                  # APK
