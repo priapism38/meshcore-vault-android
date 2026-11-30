@@ -391,6 +391,7 @@ class MeshCoreEngine(
     @kotlin.concurrent.Volatile
     private var radioSession: RadioSession? = null
     private val detachedRadioOperation = RadioOperation(this, null)
+    private val detachedAir = AirRequests(log = {})
     private val _radioSnapshots = MutableStateFlow(
         RadioSnapshot(detachedRadioOperation, null, null, emptyMap(), emptyList(), false),
     )
@@ -408,11 +409,30 @@ class MeshCoreEngine(
         // worker that is itself awaiting commandMutex or a radio response.
         val validity = Job(parent)
         val operation = RadioOperation(this@MeshCoreEngine, this)
+        // Request history belongs to this radio, including late cancellation cleanup.
+        val air = AirRequests(log = { line ->
+            radioLock.withLock {
+                if (isCurrentRadio(operation)) log(line)
+            }
+        })
     }
 
     private class RadioOperation(val engine: MeshCoreEngine, val session: RadioSession?) :
         AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<RadioOperation>
+    }
+
+    /** Receipt evidence for one recovery attempt, isolated from concurrent requests. */
+    private class RequestEvidence(val nodeKeyHex: String) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<RequestEvidence>
+        val sentAsFlood = MutableStateFlow<Boolean?>(null)
+    }
+
+    private suspend fun recordRequestSent(nodeKey: ByteArray, sent: DeviceEvent.Sent) {
+        val evidence = currentCoroutineContext()[RequestEvidence] ?: return
+        if (evidence.nodeKeyHex == nodeKey.toHex()) {
+            publishRadio { evidence.sentAsFlood.value = sent.isFlood }
+        }
     }
 
     /** Capture before dispatching UI/service work so it cannot select a later radio. */
@@ -446,6 +466,12 @@ class MeshCoreEngine(
             throw CancellationException("Radio session changed")
         }
         return session
+    }
+
+    private suspend fun airRequests(): AirRequests {
+        val operation = currentCoroutineContext()[RadioOperation]
+            ?: throw CancellationException("Missing radio operation")
+        return radioLock.withLock { checkRadio(operation)?.air ?: detachedAir }
     }
 
     /** A whole operation, including its waits and follow-up commands, belongs to one radio. */
@@ -553,6 +579,7 @@ class MeshCoreEngine(
      * debounce every one would spawn a coroutine and a radio command.
      */
     private val lastContactRefresh = HashMap<String, Long>()
+    private val scheduledContactRefresh = HashSet<String>()
     private val refreshMutex = Mutex()
 
     val isReady: Boolean get() = _state.value == EngineState.Ready
@@ -659,6 +686,7 @@ class MeshCoreEngine(
         _radioDefaultScope.value = RadioDefaultScope.NotRead
         drainingQueue = false
         lastContactRefresh.clear()
+        scheduledContactRefresh.clear()
         cliStragglers = CliStragglers()
         pendingArrivals = emptyList()
         // The next radio's slots are unknown until we read them, even
@@ -697,6 +725,8 @@ class MeshCoreEngine(
                     if (skew > 30 || skew < -30) {
                         sendAndAwait(Frames.setDeviceTime(nowSeconds())) { it is DeviceEvent.Ok }
                         log("Radio clock skew ${skew}s — corrected")
+                    } else {
+                        log("Radio clock skew ${skew}s (phone minus radio) — within ±30 s, left alone")
                     }
                 }
 
@@ -835,6 +865,7 @@ class MeshCoreEngine(
                     log("Contact map at capacity ($cap) — dropping ${c.publicKeyHex.take(12)}")
                 } else {
                     // A single by-key read: the radio holds this one.
+                    noteRouteChange(_contacts.value[c.publicKeyHex], c)
                     _contacts.value = _contacts.value + (c.publicKeyHex to c)
                 }
             }
@@ -1001,7 +1032,9 @@ class MeshCoreEngine(
                 emitMeshEvent(MeshEvent.ContactDeletedByRadio(keyHex))
             }
             DeviceEvent.ContactsFull -> _contactsFull.value = true
-            is DeviceEvent.PathUpdated -> refreshContactDebounced(event.publicKey, session)
+            // Read route changes promptly; adverts retain the longer debounce.
+            is DeviceEvent.PathUpdated ->
+                refreshContactDebounced(event.publicKey, session, PATH_REFRESH_WINDOW_MS)
 
             is DeviceEvent.LogRxData -> handleRxLog(event)
 
@@ -1090,32 +1123,66 @@ class MeshCoreEngine(
     }
 
     /**
-     * Refresh a contact record at most once per [REFRESH_DEBOUNCE_MS].
+     * Refresh a contact record at most once per [windowMs], and never
+     * lose the last change: an event inside the window schedules one
+     * refresh for the moment the window closes, rather than being
+     * dropped.
+     *
+     * Dropping was the old behaviour, and it hid route changes. Two path
+     * updates 23 s apart (a flood login, then the recovery's flood) left
+     * the app holding the first route while the radio used the second —
+     * so the app described sends by a route the radio no longer had.
+     *
      * Launched (not awaited) because handleEvent runs on the RX
      * collector and a suspending send would deadlock against a held
      * command mutex whose waiter needs this collector to keep running.
      */
-    private fun refreshContactDebounced(pubKey: ByteArray, session: RadioSession) {
+    private fun refreshContactDebounced(
+        pubKey: ByteArray,
+        session: RadioSession,
+        windowMs: Long = REFRESH_DEBOUNCE_MS,
+    ) {
         val hex = pubKey.toHex()
         radioScope(session).launch { withRadioOperation {
-            val now = nowSeconds() * 1000
-            val proceed = refreshMutex.withLock {
+            val waitMs = refreshMutex.withLock {
                 publishRadio {
-                val last = lastContactRefresh[hex] ?: 0L
-                if (now - last < REFRESH_DEBOUNCE_MS) {
-                    false
-                } else {
-                    lastContactRefresh[hex] = now
-                    // Bound the debounce map itself.
-                    if (lastContactRefresh.size > MAX_TRACKED_CONTACTS) {
-                        lastContactRefresh.clear()
+                    if (hex in scheduledContactRefresh) null else {
+                        val now = nowSeconds() * 1000
+                        val last = lastContactRefresh[hex]
+                        if (lastContactRefresh.size > MAX_TRACKED_CONTACTS) lastContactRefresh.clear()
+                        val wait = if (last == null) 0L else (last + windowMs - now).coerceIn(0L, windowMs)
+                        scheduledContactRefresh += hex
+                        wait
                     }
-                    true
                 }
+            } ?: return@withRadioOperation
+            try {
+                if (waitMs > 0) delay(waitMs)
+            } finally {
+                // Cancellation may finish after another radio has attached.
+                radioLock.withLock {
+                    if (radioSession === session) {
+                        scheduledContactRefresh -= hex
+                        lastContactRefresh[hex] = nowSeconds() * 1000
+                    }
                 }
             }
-            if (proceed) sendOnly(Frames.getContactByKey(pubKey))
+            sendOnly(Frames.getContactByKey(pubKey))
         } }
+    }
+
+    /**
+     * Log a change to the route the radio holds for a contact — the
+     * evidence a "no answer" needs, since every request goes down it.
+     * Only for a record we already had: the first full read at connect
+     * would otherwise log every contact on the radio.
+     */
+    private fun noteRouteChange(old: Contact?, new: Contact) {
+        if (old == null) return
+        val before = AirRequests.route(old)
+        val after = AirRequests.route(new)
+        if (before == after) return
+        log("[Route] ${AirRequests.nodeLabel(new.publicKey)} $after (was $before)")
     }
 
     private fun emitChannelMessage(
@@ -1668,6 +1735,7 @@ class MeshCoreEngine(
         repeaterPubKey: ByteArray,
         password: String,
     ): LoginOutcome = withRadioOperation {
+        val air = airRequests()
         coroutineScope {
             // Subscribe to the OUTCOME before the frame is sent, not after
             // the RESP_CODE_SENT comes back. On a 0-hop link the node's
@@ -1680,30 +1748,61 @@ class MeshCoreEngine(
                 _events.first { it is DeviceEvent.LoginSuccess || it is DeviceEvent.LoginFail }
             }
 
-            val sent = sendAndAwait(
-                Frames.sendLogin(repeaterPubKey, password),
-                timeoutMs = 10_000,
-            ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
+            // Described, never quoted: the ledger only ever learns whether
+            // the password was blank, which is the free ACL probe.
+            val ticket = air.begin(
+                if (password.isEmpty()) "login (blank password)" else "login (password)",
+                repeaterPubKey,
+            )
+            var result = AirRequests.CANCELLED
+            try {
+                val sent = sendAndAwait(
+                    Frames.sendLogin(repeaterPubKey, password),
+                    timeoutMs = 10_000,
+                ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
 
-            if (sent == null) {
+                if (sent == null) {
+                    outcome.cancel()
+                    result = AirRequests.NOT_SENT
+                    return@coroutineScope LoginOutcome.NoAnswer
+                }
+
+                // The same round-trip budget as every other request. A login
+                // is a request with a reply, and a 5 s floor on a 4.7 s radio
+                // estimate gave up on answers that were on their way: both
+                // nodes in a captured log missed the first flood login and
+                // took the second about three seconds later.
+                val budget = BinaryRequestBudget.budget(sent.timeoutMs)
+                recordRequestSent(repeaterPubKey, sent)
+                air.sent(ticket, sent.isFlood, sent.timeoutMs, budget)
+                val ev = withTimeoutOrNull(budget) { outcome.await() }
                 outcome.cancel()
-                return@coroutineScope LoginOutcome.NoAnswer
-            }
-
-            val budget = sent.timeoutMs.coerceIn(MIN_LOGIN_WAIT_MS, MAX_LOGIN_WAIT_MS)
-            val ev = withTimeoutOrNull(budget) { outcome.await() }
-            outcome.cancel()
-            when (ev) {
-                is DeviceEvent.LoginSuccess ->
-                    LoginOutcome(
-                        accepted = true,
-                        isAdmin = ev.permissions == PERMISSION_ADMIN,
-                        answered = true,
-                        permissions = ev.permissions,
-                        aclPermissions = ev.aclPermissions,
-                    )
-                is DeviceEvent.LoginFail -> LoginOutcome.Rejected
-                else -> LoginOutcome.NoAnswer
+                when (ev) {
+                    is DeviceEvent.LoginSuccess -> {
+                        result = if (ev.permissions == PERMISSION_ADMIN) {
+                            "accepted as admin"
+                        } else {
+                            "accepted, not admin"
+                        }
+                        LoginOutcome(
+                            accepted = true,
+                            isAdmin = ev.permissions == PERMISSION_ADMIN,
+                            answered = true,
+                            permissions = ev.permissions,
+                            aclPermissions = ev.aclPermissions,
+                        )
+                    }
+                    is DeviceEvent.LoginFail -> {
+                        result = "rejected"
+                        LoginOutcome.Rejected
+                    }
+                    else -> {
+                        result = AirRequests.NO_ANSWER
+                        LoginOutcome.NoAnswer
+                    }
+                }
+            } finally {
+                air.finish(ticket, result)
             }
         }
     }
@@ -1716,8 +1815,9 @@ class MeshCoreEngine(
      * branch a text message takes (`BaseChatMesh::sendLogin`:
      * `out_path_len == OUT_PATH_UNKNOWN ? sendFloodScoped : sendDirect`).
      * So a login inherits the stale-path failure mode exactly, and gets
-     * the same remedy as [SendRetry] applies to messages: the last
-     * attempt clears the dead path and floods.
+     * the same path-reset remedy as [SendRetry] applies to messages.
+     * Sign-in floods on the second attempt to avoid another full wait
+     * over a dead route.
      *
      * The firmware itself never retries — `sendLogin()` transmits once
      * and returns — so this is the client's job. Each attempt is a fresh
@@ -1745,10 +1845,19 @@ class MeshCoreEngine(
                 maxAttempts = maxAttempts,
                 hasStoredPath = hasStoredPath,
                 floodFallbackEnabled = floodFallbackEnabled,
+                floodOnAttempt = SendRetry.LOGIN_FLOOD_ATTEMPT,
             )
             if (route == SendRetry.Route.ResetAndFlood) {
-                runCatchingRadio { resetPath(repeaterPubKey) }
+                resetPathOrFalse(repeaterPubKey)
             }
+            log(
+                "[Login] ${AirRequests.nodeLabel(repeaterPubKey)} attempt ${attempt + 1}/$maxAttempts · " +
+                    when {
+                        route == SendRetry.Route.ResetAndFlood -> "path reset first, so it floods"
+                        hasStoredPath -> "over the stored path"
+                        else -> "no stored path, so it floods"
+                    },
+            )
             last = sendLogin(repeaterPubKey, password)
             if (last.accepted || last.answered) return@withRadioOperation last
         }
@@ -1756,80 +1865,54 @@ class MeshCoreEngine(
     }
 
     /**
-     * Clear the route to [repeaterPubKey] in both directions.
+     * Run [request], and if it goes unanswered, clear the stored route and
+     * run it once more — which floods it, and re-learns the route both
+     * ways. [PathRecovery] says why that and nothing else.
      *
-     * `CMD_RESET_PATH` clears it on our side, which forces the login
-     * that follows to go out as a flood; the flood is what makes the
-     * repeater clear ITS cached `out_path` for us
-     * (`simple_repeater/MyMesh.cpp`, `if (is_flood) client->out_path_len
-     * = OUT_PATH_UNKNOWN`). Doing only one half leaves the reply going
-     * down the same dead route.
+     * Null out means no answer. A request that fails for another reason —
+     * a node staying silent to a guest, say — looks the same at this
+     * layer and costs one flood to find out.
      *
-     * The login carries a **blank password on purpose**. For a sender
-     * already in the ACL the firmware never reaches the password
-     * comparison, so this re-establishes the route without putting the
-     * credential on the air. It answering also tells us something worth
-     * knowing: we are still in the node's ACL.
-     *
-     * Returns true when the node answered.
-     */
-    suspend fun resetPathAndProbe(repeaterPubKey: ByteArray): Boolean = withRadioOperation {
-        runCatchingRadio { resetPath(repeaterPubKey) }
-        return@withRadioOperation runCatchingRadio { sendLogin(repeaterPubKey, "").answered }.getOrDefault(false)
-    }
-
-    /**
-     * Run [request], and if it goes unanswered, repair the route and try
-     * again — the thing the user was doing by hand with Sign out /
-     * Sign in.
-     *
-     * The escalation order lives in [PathRecovery] and is tested there.
-     * What this adds is the reason the loop is shaped the way it is: a
-     * repair that itself goes unanswered escalates **without** re-sending
-     * the request. Re-sending after a failed repair would burn another
-     * full timeout to learn nothing — the route demonstrably was not
-     * fixed.
-     *
-     * [password] null or blank means the credential is not available
-     * (never saved, or the keystore is locked); the free probe still
-     * runs, and the loop simply ends one stage earlier.
-     *
-     * Null out means the same thing it meant before: no answer. A
-     * request that fails for any other reason — the node replying "not
-     * admin" by staying silent, for instance — is indistinguishable
-     * from a timeout at this layer, and gets the same treatment. That
-     * costs a wasted repair in a case that was never going to work; the
-     * alternative is not attempting recovery for the case that was.
+     * Cancellation is not an answer: it propagates, so a caller that
+     * stops waiting (the user leaving the screen) ends the ladder there,
+     * instead of each later step catching the cancellation, failing at
+     * once, and the ladder reporting the node unreachable.
      */
     suspend fun <T> withPathRecovery(
         repeaterPubKey: ByteArray,
-        password: String?,
         onStage: (PathRecovery.Stage) -> Unit = {},
         request: suspend () -> T?,
     ): T? = withRadioOperation {
-        val hasPassword = !password.isNullOrBlank()
+        val node = AirRequests.nodeLabel(repeaterPubKey)
         var stage = PathRecovery.Stage.Initial
         while (true) {
-            request()?.let { return@withRadioOperation it }
-
-            // Escalate until a repair reports success. PathRecovery only
-            // ever moves forwards and Exhausted is absorbing, so this
-            // terminates whatever the radio does.
-            var repaired = false
-            while (!repaired) {
-                stage = PathRecovery.escalate(stage, hasPassword)
-                if (stage == PathRecovery.Stage.Exhausted) return@withRadioOperation null
-                publishRadio { onStage(stage) }
-                repaired = when (stage) {
-                    PathRecovery.Stage.PathReset ->
-                        resetPathAndProbe(repeaterPubKey)
-                    PathRecovery.Stage.Reauthenticated ->
-                        runCatchingRadio {
-                            sendLoginWithRetry(repeaterPubKey, password!!).accepted
-                        }.getOrDefault(false)
-                    else -> false
+            val evidence = RequestEvidence(repeaterPubKey.toHex())
+            withContext(evidence) { request() }?.let {
+                if (stage != PathRecovery.Stage.Initial) {
+                    log("[Recovery] $node answered after $stage")
                 }
-                if (repaired) log("Path recovery: $stage repaired the route")
+                return@withRadioOperation it
+            }
+            log("[Recovery] $node request unanswered at $stage")
+            // How the radio actually sent it (RESP_CODE_SENT), not how we
+            // expected it to: a request that already flooded has had the
+            // repair, and repeating it is the same flood twice.
+            val alreadyFlooded = evidence.sentAsFlood.value == true
+            stage = PathRecovery.escalate(stage, alreadyFlooded)
+            if (stage == PathRecovery.Stage.Exhausted) {
+                log(
+                    "[Recovery] $node exhausted" +
+                        if (alreadyFlooded) " (it was already sent as a flood)" else "",
+                )
+                return@withRadioOperation null
+            }
+            log("[Recovery] $node → $stage: route cleared, asking again by flood")
+            publishRadio { onStage(stage) }
+            // A reset the radio refused (contact gone from its table)
+            // leaves the request going out as before. Asking once more
+            // is still the right last try, and the log says what went out.
+            if (!resetPathOrFalse(repeaterPubKey)) {
+                log("[Recovery] $node the radio did not confirm the route reset")
             }
         }
         @Suppress("UNREACHABLE_CODE")
@@ -1846,8 +1929,17 @@ class MeshCoreEngine(
         return ev as? DeviceEvent.Sent
     }
 
-    suspend fun requestStatus(repeaterPubKey: ByteArray) {
-        sendOnly(Frames.sendStatusRequest(repeaterPubKey))
+    suspend fun requestStatus(repeaterPubKey: ByteArray): Unit = withRadioOperation {
+        val air = airRequests()
+        // Nothing waits for this one, but the radio still clears its
+        // pending reply for it — so it is logged as superseding anything
+        // in flight, and closed at once.
+        val ticket = air.begin("status (not waited for)", repeaterPubKey)
+        try {
+            sendOnly(Frames.sendStatusRequest(repeaterPubKey))
+        } finally {
+            air.finish(ticket, "handed to the radio")
+        }
     }
 
     /**
@@ -1867,6 +1959,8 @@ class MeshCoreEngine(
         // wait a user actually sits through.
         val status = sendThenAwait(
             timeoutMs = timeoutMs,
+            kind = "status",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
             buildFrame = { Frames.sendStatusRequest(repeaterPubKey) },
         ) { event, _ ->
@@ -1898,6 +1992,8 @@ class MeshCoreEngine(
         val body = binaryRequest(
             Frames.sendBinaryRequest(repeaterPubKey, AccessList.requestPayload()),
             timeoutMs = timeoutMs,
+            kind = "access list",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
         ) ?: return@withRadioOperation null
         return@withRadioOperation AccessList.parseBinary(body)
@@ -1919,6 +2015,8 @@ class MeshCoreEngine(
         val body = binaryRequest(
             Frames.sendBinaryRequest(repeaterPubKey, OwnerInfo.requestPayload()),
             timeoutMs = timeoutMs,
+            kind = "owner info",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
         ) ?: return@withRadioOperation null
         return@withRadioOperation OwnerInfo.parse(body)
@@ -1952,6 +2050,8 @@ class MeshCoreEngine(
                 request.payload(crypto.randomBytes(Neighbours.NONCE_BYTES)),
             ),
             timeoutMs = timeoutMs,
+            kind = "neighbours (offset ${request.offset})",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
         ) ?: return@withRadioOperation null
         return@withRadioOperation Neighbours.parse(body, request)
@@ -1981,6 +2081,8 @@ class MeshCoreEngine(
         val body = binaryRequest(
             Frames.sendBinaryRequest(pubKey, byteArrayOf(Codes.REQ_TYPE_GET_TELEMETRY.toByte(), 0, 0, 0, 0)),
             timeoutMs = timeoutMs,
+            kind = "telemetry",
+            nodeKey = pubKey,
             onSent = onSent,
         ) ?: return@withRadioOperation emptyList()
         return@withRadioOperation CayenneLpp.parse(body)
@@ -2082,8 +2184,40 @@ class MeshCoreEngine(
         return@withRadioOperation false
     }
 
-    suspend fun resetPath(pubKey: ByteArray): Boolean =
-        sendAndAwait(Frames.resetPath(pubKey)) { it is DeviceEvent.Ok } is DeviceEvent.Ok
+    /**
+     * [resetPath] for a retry loop: a failure (the link dropped) is
+     * false, so the loop carries on to its "no answer"; cancellation
+     * still ends it.
+     */
+    private suspend fun resetPathOrFalse(pubKey: ByteArray): Boolean = try {
+        resetPath(pubKey)
+    } catch (c: kotlinx.coroutines.CancellationException) {
+        throw c
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * Clear the radio's stored route to [pubKey], so the next send floods.
+     *
+     * The radio does exactly one thing — `out_path_len = OUT_PATH_UNKNOWN`
+     * (`companion_radio/MyMesh.cpp:1321`) — and pushes nothing back, so
+     * our copy of the contact is updated to match here. Without it the
+     * app went on describing the old route: a login logged as "over the
+     * stored path" went out as a flood.
+     */
+    suspend fun resetPath(pubKey: ByteArray): Boolean = withRadioOperation {
+        val ok = sendAndAwait(Frames.resetPath(pubKey)) { it is DeviceEvent.Ok } is DeviceEvent.Ok
+        if (ok) publishRadio {
+            val hex = pubKey.toHex()
+            _contacts.value[hex]?.let { old ->
+                val cleared = old.copy(pathLen = PathCodec.PATH_LEN_FLOOD)
+                noteRouteChange(old, cleared)
+                _contacts.value = _contacts.value + (hex to cleared)
+            }
+        }
+        return@withRadioOperation ok
+    }
 
     /**
      * Toggle the favourite bit in a contact's flags (the radio owns the
@@ -2855,6 +2989,7 @@ class MeshCoreEngine(
         timeoutMs: Long,
         replyPathHashWidth: Int?,
     ): ByteArray? = coroutineScope {
+        val air = airRequests()
         val width = replyPathHashWidth ?: _deviceInfo.value?.pathHashByteWidth ?: 1
         val replies = CoroutineChannel<ByteArray>(CoroutineChannel.UNLIMITED)
         // Buffer binary responses from before the send: the correlation
@@ -2863,36 +2998,45 @@ class MeshCoreEngine(
         val pump = launch(start = CoroutineStart.UNDISPATCHED) {
             events.collect { if (it is DeviceEvent.BinaryResponse) replies.trySend(it.payload) }
         }
-        val sent = sendAndAwait(
-            Frames.sendAnonRequest(
-                repeaterPubKey,
-                Codes.ANON_REQ_TYPE_REGIONS,
-                replyPath,
-                replyHopCount,
-                width,
-            ),
-            timeoutMs = 10_000,
-        ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
+        val ticket = air.begin("regions (anonymous)", repeaterPubKey)
+        var outcome = AirRequests.CANCELLED
+        try {
+            val sent = sendAndAwait(
+                Frames.sendAnonRequest(
+                    repeaterPubKey,
+                    Codes.ANON_REQ_TYPE_REGIONS,
+                    replyPath,
+                    replyHopCount,
+                    width,
+                ),
+                timeoutMs = 10_000,
+            ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
 
-        val body = if (sent == null) {
-            null
-        } else {
-            // The radio's own airtime estimate is the best wait; bound it.
-            val wait = (sent.timeoutMs + REGION_REPLY_GRACE_MS).coerceIn(5_000, timeoutMs)
-            withTimeoutOrNull(wait) {
-                var match: ByteArray? = null
-                for (payload in replies) {
-                    if (binaryResponseTag(payload) == sent.ackHash) {
-                        match = binaryResponseBody(payload)
-                        break
+            val body = if (sent == null) {
+                outcome = AirRequests.NOT_SENT
+                null
+            } else {
+                // The radio's own airtime estimate is the best wait; bound it.
+                val wait = (sent.timeoutMs + REGION_REPLY_GRACE_MS).coerceIn(5_000, timeoutMs)
+                recordRequestSent(repeaterPubKey, sent)
+                air.sent(ticket, sent.isFlood, sent.timeoutMs, wait)
+                withTimeoutOrNull(wait) {
+                    var match: ByteArray? = null
+                    for (payload in replies) {
+                        if (binaryResponseTag(payload) == sent.ackHash) {
+                            match = binaryResponseBody(payload)
+                            break
+                        }
                     }
-                }
-                match
+                    match
+                }.also { outcome = if (it != null) AirRequests.ANSWERED else AirRequests.NO_ANSWER }
             }
+            pump.cancel()
+            replies.close()
+            body
+        } finally {
+            air.finish(ticket, outcome)
         }
-        pump.cancel()
-        replies.close()
-        body
     }
 
     /**
@@ -2934,12 +3078,15 @@ class MeshCoreEngine(
      */
     private suspend fun <T> sendThenAwait(
         timeoutMs: Long,
+        kind: String,
+        nodeKey: ByteArray,
         attempt: Int = 1,
         ofAttempts: Int = 1,
         onSent: ((BinaryRequestBudget.InFlight) -> Unit)? = null,
         buildFrame: () -> ByteArray,
         match: (DeviceEvent, DeviceEvent.Sent) -> T?,
     ): T? = coroutineScope {
+        val air = airRequests()
         val seen = CoroutineChannel<DeviceEvent>(CoroutineChannel.UNLIMITED)
         // Buffer from BEFORE the send: the correlation tag is only known
         // once the receipt arrives, and a 0-hop node can answer inside
@@ -2947,38 +3094,47 @@ class MeshCoreEngine(
         val pump = launch(start = CoroutineStart.UNDISPATCHED) {
             events.collect { seen.trySend(it) }
         }
-        val sent = sendAndAwait(buildFrame(), timeoutMs = 10_000) {
-            it is DeviceEvent.Sent
-        } as? DeviceEvent.Sent
+        val ticket = air.begin(kind, nodeKey)
+        var outcome = AirRequests.CANCELLED
+        try {
+            val sent = sendAndAwait(buildFrame(), timeoutMs = 10_000) {
+                it is DeviceEvent.Sent
+            } as? DeviceEvent.Sent
 
-        val result = if (sent == null) {
-            null
-        } else {
-            val budget = BinaryRequestBudget.budget(sent.timeoutMs).coerceAtMost(timeoutMs)
-            publishRadio { onSent?.invoke(
-                BinaryRequestBudget.InFlight(
-                    isFlood = sent.isFlood,
-                    estimateMs = sent.timeoutMs,
-                    budgetMs = budget,
-                    attempt = attempt,
-                    ofAttempts = ofAttempts,
-                ),
-            ) }
-            withTimeoutOrNull(budget) {
-                var found: T? = null
-                for (event in seen) {
-                    val hit = match(event, sent)
-                    if (hit != null) {
-                        found = hit
-                        break
+            val result = if (sent == null) {
+                outcome = AirRequests.NOT_SENT
+                null
+            } else {
+                val budget = BinaryRequestBudget.budget(sent.timeoutMs).coerceAtMost(timeoutMs)
+                recordRequestSent(nodeKey, sent)
+                air.sent(ticket, sent.isFlood, sent.timeoutMs, budget)
+                publishRadio { onSent?.invoke(
+                    BinaryRequestBudget.InFlight(
+                        isFlood = sent.isFlood,
+                        estimateMs = sent.timeoutMs,
+                        budgetMs = budget,
+                        attempt = attempt,
+                        ofAttempts = ofAttempts,
+                    ),
+                ) }
+                withTimeoutOrNull(budget) {
+                    var found: T? = null
+                    for (event in seen) {
+                        val hit = match(event, sent)
+                        if (hit != null) {
+                            found = hit
+                            break
+                        }
                     }
-                }
-                found
+                    found
+                }.also { outcome = if (it != null) AirRequests.ANSWERED else AirRequests.NO_ANSWER }
             }
+            pump.cancel()
+            seen.close()
+            result
+        } finally {
+            air.finish(ticket, outcome)
         }
-        pump.cancel()
-        seen.close()
-        result
     }
 
     /**
@@ -2993,11 +3149,15 @@ class MeshCoreEngine(
     private suspend fun binaryRequest(
         frame: ByteArray,
         timeoutMs: Long,
+        kind: String,
+        nodeKey: ByteArray,
         attempt: Int = 1,
         ofAttempts: Int = 1,
         onSent: ((BinaryRequestBudget.InFlight) -> Unit)? = null,
     ): ByteArray? = sendThenAwait(
         timeoutMs = timeoutMs,
+        kind = kind,
+        nodeKey = nodeKey,
         attempt = attempt,
         ofAttempts = ofAttempts,
         onSent = onSent,
@@ -3027,6 +3187,8 @@ class MeshCoreEngine(
         val prefix = pubKey.copyOf(6).toHex()
         return@withRadioOperation sendThenAwait(
             timeoutMs = timeoutMs,
+            kind = "path discovery",
+            nodeKey = pubKey,
             buildFrame = { Frames.sendPathDiscovery(pubKey) },
         ) { event, _ ->
             (event as? DeviceEvent.PathDiscovered)?.result?.takeIf { it.keyPrefixHex == prefix }
@@ -3111,14 +3273,9 @@ class MeshCoreEngine(
 
         private const val DEFAULT_TIMEOUT_MS = 6_000L
 
-        // Floor and ceiling on the radio's own login estimate. The floor
-        // covers a suspiciously small estimate on a 0-hop link; the
-        // ceiling stops one bad number hanging the sign-in dialog.
-        private const val MIN_LOGIN_WAIT_MS = 5_000L
-        private const val MAX_LOGIN_WAIT_MS = 45_000L
-
         /** Minimum gap between contact-record refreshes per node. */
         private const val REFRESH_DEBOUNCE_MS = 30_000L
+        private const val PATH_REFRESH_WINDOW_MS = 2_000L
 
         /** Hard ceiling on tracked contacts, independent of firmware. */
         private const val MAX_TRACKED_CONTACTS = 1024

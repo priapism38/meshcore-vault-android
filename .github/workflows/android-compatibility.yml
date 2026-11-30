@@ -4,7 +4,7 @@ name: Android compatibility
 # workflow_dispatch cannot start a workflow absent from the default branch.
 on:
   push:
-    branches: [hardening/android-compatibility, hardening/android-session-stabilization]
+    branches: [hardening/android-compatibility, hardening/android-session-stabilization, 'hardening/android-upstream-**']
     paths:
       - 'androidApp/**'
       - 'shared/**'

@@ -1,8 +1,10 @@
 # MeshCore Vault for Android
 
-[![Android CI for this fork](https://github.com/priapism38/meshcore-vault-android/actions/workflows/android-ci.yml/badge.svg?branch=hardening%2Fandroid-session-stabilization)](https://github.com/priapism38/meshcore-vault-android/actions/workflows/android-ci.yml?query=branch%3Ahardening%2Fandroid-session-stabilization)
+[![Android CI for this fork](https://github.com/priapism38/meshcore-vault-android/actions/workflows/android-ci.yml/badge.svg?branch=hardening%2Fandroid-upstream-0.11.7)](https://github.com/priapism38/meshcore-vault-android/actions/workflows/android-ci.yml?query=branch%3Ahardening%2Fandroid-upstream-0.11.7)
 
 This fork builds on [thatSFguy’s MeshCore Android client](https://github.com/thatSFguy/meshcore-mobile-app) and its existing SQLCipher storage. The debug app installs on its own. You can open it and finish setup offline. Sending messages over LoRa requires a MeshCore companion radio.
+
+This branch includes the [MeshCore Hardened Android 0.11.7 fixes](https://github.com/thatSFguy/meshcore-mobile-app/releases/tag/android-v0.11.7) for repeater sign-in and route recovery. See the [fork changelog](https://github.com/priapism38/meshcore-vault-android/blob/main/FORK_CHANGELOG.md) for tested checkpoints and the [upstream check](https://github.com/priapism38/meshcore-vault-android/actions/workflows/upstream-monitor.yml) for pending reviews.
 
 ## What this fork changes
 

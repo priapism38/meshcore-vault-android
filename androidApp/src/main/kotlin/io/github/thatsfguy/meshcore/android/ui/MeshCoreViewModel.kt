@@ -65,6 +65,8 @@ import io.github.thatsfguy.meshcore.util.toHex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -2228,8 +2230,8 @@ class MeshCoreViewModel internal constructor(
     }
 
     /** True while a login round-trip is in flight, per node. */
-    private val _loginInFlight = MutableStateFlow<Set<String>>(emptySet())
-    val loginInFlight: StateFlow<Set<String>> = _loginInFlight
+    private val loginAttempts = LoginAttempts()
+    val loginInFlight: StateFlow<Set<String>> = loginAttempts.inFlight
 
     /** Last login failure per node, cleared on the next attempt. */
     private val _loginError = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -2241,8 +2243,11 @@ class MeshCoreViewModel internal constructor(
         adminRadio = context
         _adminSessions.value = emptyMap()
         _requestInFlight.value = emptyMap()
-        _loginInFlight.value = emptySet()
         _loginError.value = emptyMap()
+        val oldLogins = loginJobs.values.toList()
+        loginJobs.clear()
+        loginAttempts.clear()
+        oldLogins.forEach { it.cancel() }
     }
 
     init {
@@ -2269,29 +2274,54 @@ class MeshCoreViewModel internal constructor(
      */
     fun repeaterLogin(keyHex: String, password: String, savePassword: Boolean) {
         val svc = _service.value ?: return
-        storageScope.launchRadio(svc) {
-            val result = performLogin(keyHex, password, savePassword)
-            // A guard that stopped this before it reached the radio has
-            // already said why, in the dialog, next to the button that
-            // did nothing. A transient "No answer from the node" on top
-            // of it would name the wrong culprit.
-            if (!result.attempted) return@launchRadio
-            val sealNote = if (result.sealFailed) {
-                " — but this device's keystore refused to store the password, " +
-                    "so you'll need to type it again next time"
-            } else {
-                ""
-            }
-            transientMessage.value = when {
-                result.session == AdminSession.Admin -> "Logged in as admin$sealNote"
-                // Say what was GRANTED, not what was asked for. A guest
-                // grant is a successful login, not a failure.
-                result.session == AdminSession.Member -> "Signed in to the room$sealNote"
-                result.session == AdminSession.Guest -> "Logged in as guest — read-only$sealNote"
-                result.answered -> "Password rejected"
-                else -> "No answer from the node"
+        val radio = svc.engine.radioOperationContext()
+        svc.engine.whileCurrentRadio(radio) {
+            alignAdminRadio(radio)
+            loginJobs.remove(keyHex)?.cancel()
+            loginJobs[keyHex] = storageScope.launchRadio(svc, radio) {
+                val result = performLogin(keyHex, password, savePassword)
+                // A guard that stopped this before it reached the radio has
+                // already said why, in the dialog, next to the button that
+                // did nothing. A transient "No answer from the node" on top
+                // of it would name the wrong culprit.
+                if (!result.attempted) return@launchRadio
+                val sealNote = if (result.sealFailed) {
+                    " — but this device's keystore refused to store the password, " +
+                        "so you'll need to type it again next time"
+                } else {
+                    ""
+                }
+                transientMessage.value = when {
+                    result.session == AdminSession.Admin -> "Logged in as admin$sealNote"
+                    // Say what was GRANTED, not what was asked for. A guest
+                    // grant is a successful login, not a failure.
+                    result.session == AdminSession.Member -> "Signed in to the room$sealNote"
+                    result.session == AdminSession.Guest -> "Logged in as guest — read-only$sealNote"
+                    result.answered -> "Password rejected"
+                    else -> "No answer from the node"
+                }
             }
         }
+    }
+
+    /**
+     * Sign-ins still running, per node, so one can be stopped.
+     *
+     * Three attempts at a distant node can take a minute, and the dialog
+     * used to lock its Cancel button for all of it. Stopping it is the
+     * right answer rather than letting it run on unseen: the radio holds
+     * one pending reply, so a login left running in the background would
+     * keep wiping the answer to whatever the user went to look at.
+     */
+    private val loginJobs = HashMap<String, Job>()
+
+    /**
+     * Stop a sign-in in progress. Nothing is recorded — not a failure,
+     * not an error — because the user asked for nothing to happen.
+     */
+    fun cancelLogin(keyHex: String) {
+        loginAttempts.cancel(keyHex)
+        loginJobs.remove(keyHex)?.cancel()
     }
 
     /** What one login round trip settled. */
@@ -2339,82 +2369,85 @@ class MeshCoreViewModel internal constructor(
                 (keyHex to "That contact's public key is unreadable.")
             return@withRadioSession LoginResult(AdminSession.None, false, sealFailed = false, attempted = false)
         }
+        val attemptJob = currentCoroutineContext().job
         svc.engine.whileCurrentRadio(actor.context) {
             alignAdminRadio(actor.context)
-            _loginInFlight.value = _loginInFlight.value + keyHex
+            loginAttempts.start(keyHex, attemptJob)
             _loginError.value = _loginError.value - keyHex
         }
-        val outcome = try {
-            runCatchingRadio {
+        try {
+            val outcome = runCatchingRadio {
                 svc.engine.sendLoginWithRetry(
                     key,
                     password,
                     floodFallbackEnabled = prefs.floodFallbackOnLastRetry,
                 )
             }.getOrDefault(io.github.thatsfguy.meshcore.engine.LoginOutcome.NoAnswer)
-        } finally {
-            svc.engine.whileCurrentRadio(actor.context) { _loginInFlight.value = _loginInFlight.value - keyHex }
-        }
-        // Only seal a credential the node actually accepted.
-        //
-        // The result is not optional. On a device whose Keystore
-        // rejects every key spec — which KeystoreSecretVault
-        // documents as real, on shipped Samsung firmware — this
-        // returns false and stores nothing, and dropping that
-        // meant the dialog offered "Save password", said nothing,
-        // and asked again next session.
-        var sealFailed = false
-        if (outcome.accepted && savePassword) {
-            sealFailed = !svc.secrets.storeLoginPassword(keyHex, password)
-        }
-        // What the NODE granted, straight from its reply bytes. A room
-        // distinguishes a member who may post from a read-only guest;
-        // see grantedSession.
-        val role = when (actor.contacts[keyHex]?.type ?: db.contacts().allOnce(self).firstOrNull { it.keyHex == keyHex }?.type) {
-            Codes.ADV_TYPE_ROOM -> NodeRole.Room
-            Codes.ADV_TYPE_SENSOR -> NodeRole.Sensor
-            else -> NodeRole.Repeater
-        }
-        val granted = if (!outcome.accepted) {
-            AdminSession.None
-        } else {
-            io.github.thatsfguy.meshcore.presentation.grantedSession(
-                role,
-                isAdmin = outcome.isAdmin,
-                legacyPermission = outcome.permissions,
-                aclPermissions = outcome.aclPermissions,
-            )
-        }
-        svc.engine.whileCurrentRadio(actor.context) {
-            alignAdminRadio(actor.context)
-            _adminSessions.value = _adminSessions.value + (keyHex to granted)
-        }
-        // A node that answered at all is not in update mode.
-        //
-        // The Nordic bootloader is a BLE-only image — it has no LoRa
-        // stack, and MeshCore's firmware is not running underneath
-        // it to receive anything. So any reply to a login, including
-        // "wrong password", is proof the application is up, and it
-        // is the cheapest evidence this app ever gets. Not using it
-        // is what left a node that had been reflashed over USB and
-        // signed straight back into still described as advertising
-        // for an update.
-        if (outcome.answered) setUpdateMode(keyHex, false)
-        if (granted == AdminSession.None) {
-            // A refusal and a silence are different problems with
-            // different fixes — check the password, or get closer.
-            _loginError.value = _loginError.value + (
-                keyHex to if (outcome.answered) {
-                    "The node rejected that password."
-                } else {
-                    "No answer from the node after ${SendRetry.DEFAULT_MAX_ATTEMPTS} tries."
-                }
+            // Only seal a credential the node actually accepted.
+            //
+            // The result is not optional. On a device whose Keystore
+            // rejects every key spec — which KeystoreSecretVault
+            // documents as real, on shipped Samsung firmware — this
+            // returns false and stores nothing, and dropping that
+            // meant the dialog offered "Save password", said nothing,
+            // and asked again next session.
+            var sealFailed = false
+            if (outcome.accepted && savePassword) {
+                sealFailed = !svc.secrets.storeLoginPassword(keyHex, password)
+            }
+            // What the NODE granted, straight from its reply bytes. A room
+            // distinguishes a member who may post from a read-only guest;
+            // see grantedSession.
+            val role = when (actor.contacts[keyHex]?.type ?: db.contacts().allOnce(self).firstOrNull { it.keyHex == keyHex }?.type) {
+                Codes.ADV_TYPE_ROOM -> NodeRole.Room
+                Codes.ADV_TYPE_SENSOR -> NodeRole.Sensor
+                else -> NodeRole.Repeater
+            }
+            val granted = if (!outcome.accepted) {
+                AdminSession.None
+            } else {
+                io.github.thatsfguy.meshcore.presentation.grantedSession(
+                    role,
+                    isAdmin = outcome.isAdmin,
+                    legacyPermission = outcome.permissions,
+                    aclPermissions = outcome.aclPermissions,
                 )
+            }
+            svc.engine.whileCurrentRadio(actor.context) {
+                alignAdminRadio(actor.context)
+                _adminSessions.value = _adminSessions.value + (keyHex to granted)
+            }
+            // A node that answered at all is not in update mode.
+            //
+            // The Nordic bootloader is a BLE-only image — it has no LoRa
+            // stack, and MeshCore's firmware is not running underneath
+            // it to receive anything. So any reply to a login, including
+            // "wrong password", is proof the application is up, and it
+            // is the cheapest evidence this app ever gets. Not using it
+            // is what left a node that had been reflashed over USB and
+            // signed straight back into still described as advertising
+            // for an update.
+            if (outcome.answered) setUpdateMode(keyHex, false)
+            if (granted == AdminSession.None) {
+                // A refusal and a silence are different problems with
+                // different fixes — check the password, or get closer.
+                _loginError.value = _loginError.value + (
+                    keyHex to if (outcome.answered) {
+                        "The node rejected that password."
+                    } else {
+                        "No answer from the node after ${SendRetry.DEFAULT_MAX_ATTEMPTS} tries."
+                    }
+                    )
+            }
+            // Any answer, a refusal included, means the node heard us and we
+            // heard it back.
+            if (outcome.answered) recordReachProof(keyHex)
+            return@withRadioSession LoginResult(granted, answered = outcome.answered, sealFailed = sealFailed)
+        } finally {
+            svc.engine.whileCurrentRadio(actor.context) {
+                loginAttempts.finish(keyHex, attemptJob)
+            }
         }
-        // Any answer, a refusal included, means the node heard us and we
-        // heard it back.
-        if (outcome.answered) recordReachProof(keyHex)
-        return@withRadioSession LoginResult(granted, answered = outcome.answered, sealFailed = sealFailed)
     }
 
     /**
@@ -2463,15 +2496,14 @@ class MeshCoreViewModel internal constructor(
      *
      * This is what "sign out and sign back in" was actually doing. The
      * repeater's ACL entry never expires — there is no session to lose —
-     * so the only thing a re-login fixed was the cached return path,
-     * and only when it happened to go out as a flood. [PathRecovery]
-     * does that deliberately, and does the free probe before it spends
-     * the password.
+     * so the only thing a re-login fixed was the route, and only when it
+     * happened to go out as a flood. [PathRecovery] floods the request
+     * itself instead, which gets the answer and the new route in one
+     * round trip, with no password on the air.
      *
-     * Recovery is gated on **being signed in**. For a node we were never
-     * signed into, a blank-password probe cannot be answered and the
-     * escalation would only spend the user's time confirming that the
-     * node is not talking to us.
+     * Recovery is gated on **being signed in**. A node we were never
+     * signed into does not answer our requests by any route, and the
+     * flood would only spend the user's time confirming it.
      *
      * [requireSession] false lifts that gate for a request that a node
      * answers on its client table alone, whatever this app thinks — see
@@ -2491,11 +2523,8 @@ class MeshCoreViewModel internal constructor(
             return@withRadioSession attempt()
         }
         // A route the user pinned cannot be repaired from here: the
-        // repeater only drops its stale return path for a FLOODED login,
-        // and a contact with a pinned path never floods. Recovery would
-        // overwrite the pin, fail anyway, and bill the user ninety
-        // seconds and a cleartext password for the privilege — measured,
-        // on hardware, not assumed.
+        // repair is a flood, and flooding means clearing the pin — the
+        // one thing the user asked us not to touch.
         if (!PathRecovery.shouldAttempt(pinned = prefs.isRoutePinned(keyHex))) {
             return@withRadioSession attempt().also {
                 if (it == null) transientMessage.value = PathRecovery.PINNED_MESSAGE
@@ -2505,7 +2534,6 @@ class MeshCoreViewModel internal constructor(
         val result = runCatchingRadio {
             svc.engine.withPathRecovery(
                 repeaterPubKey = key,
-                password = savedLoginPassword(keyHex),
                 onStage = { stage ->
                     repairedAnything = true
                     PathRecovery.progressLabel(stage)?.let { transientMessage.value = it }
@@ -2544,11 +2572,9 @@ class MeshCoreViewModel internal constructor(
      * answers with no sign-in, as it does for other clients.
      *
      * Silence from one of those runs [withPathRecovery] with the session
-     * gate lifted: path reset and a blank-password probe (free, and the
-     * flood is what makes the node drop a dead return path), then the
-     * saved password, asking again after each. The password goes on the
-     * air only when the cheaper repairs have failed. A chat node is
-     * asked once, since it has neither a client table nor a sign-in.
+     * gate lifted: the route is cleared and the request asked again by
+     * flood, which also re-learns the route. A chat node is asked once,
+     * since it has neither a client table nor a sign-in.
      */
     suspend fun fetchTelemetry(keyHex: String, contactType: Int): TelemetryFetch = withRadioSession {
         val svc = _service.value ?: return@withRadioSession TelemetryFetch.NotConnected
