@@ -322,14 +322,14 @@ connections you have to ask for, and secrets in the Keystore.
 ## Build from source
 
 ```bash
-git clone https://github.com/thatSFguy/meshcore-mobile-app
+git clone https://github.com/priapism38/meshcore-mobile-app
 cd meshcore-mobile-app
 echo "sdk.dir=/path/to/android/sdk" > local.properties
-./gradlew :shared:testDebugUnitTest :androidApp:testDebugUnitTest   # tests
+./gradlew :shared:testAndroidHostTest :androidApp:testDebugUnitTest   # tests
 ./gradlew :androidApp:assembleDebug                                  # APK
 ```
 
-Requires JDK 17+ and the Android SDK (compileSdk 34).
+Use JDK 21 and Android SDK Platform 37.1 to build and run the tests.
 
 ## Project docs
 

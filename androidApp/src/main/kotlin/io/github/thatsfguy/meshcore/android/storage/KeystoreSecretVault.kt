@@ -213,10 +213,8 @@ class KeystoreSecretVault : SecretVault {
         // storage". There is none, and there must not be:
         // SecretsRepository returns false and stores NOTHING, so a
         // password or PSK that cannot be sealed is not kept at all.
-        // (The message database is the one place with a plaintext
-        // fallback — see DatabaseKey — because losing message history
-        // is worse than storing it unencrypted, and that degradation is
-        // shown in Settings.)
+        // DatabaseKey also fails closed: message history stays intact
+        // and storage remains unavailable until its key can be used.
         throw KeystoreUnavailableException(
             "Android Keystore rejected every key-spec tier on this device " +
                 "(StrongBox / unlocked-device-required / minimal). Secrets will NOT " +
@@ -256,9 +254,8 @@ class KeystoreSecretVault : SecretVault {
  * Two callers treat it differently, on purpose:
  *  - [SecretsRepository] does not store the secret. Passwords, PSKs
  *    and community secrets are never written in the clear.
- *  - [DatabaseKey] falls back to an unencrypted message database and
- *    says so in Settings, because losing the user's history outright
- *    is worse — and pretending to be encrypted would be worse still.
+ *  - [DatabaseKey] refuses to open message storage and preserves the
+ *    existing history for recovery. There is no unencrypted fallback.
  *
  * Audit reference: 2026-05-13 HIGH-1 follow-up.
  */

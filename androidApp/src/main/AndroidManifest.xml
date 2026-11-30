@@ -20,11 +20,10 @@
     <!-- Foreground service holding the BLE/USB/TCP radio link. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <!-- dataSync FGS type for TCP-only connections: connectedDevice requires
-         a granted Bluetooth runtime permission on Android 14+, which a
-         TCP-only user who denied BLE doesn't have (carried over from
-         reticulum-mobile-app issue #35). -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Network radios also qualify as external connected devices when the
+         user has selected TCP and has declined Bluetooth permissions. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Network: TCP transport (off by default) + map tiles — the only
@@ -49,6 +48,7 @@
     -->
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -90,7 +90,7 @@
 
         <service
             android:name=".service.MeshCoreService"
-            android:foregroundServiceType="connectedDevice|dataSync"
+            android:foregroundServiceType="connectedDevice"
             android:exported="false" />
 
     </application>

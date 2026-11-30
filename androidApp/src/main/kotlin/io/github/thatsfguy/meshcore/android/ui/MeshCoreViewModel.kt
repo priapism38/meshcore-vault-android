@@ -64,6 +64,7 @@ import io.github.thatsfguy.meshcore.util.isPlausiblePosition
 import io.github.thatsfguy.meshcore.util.toHex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -112,7 +113,10 @@ private fun deviceCountry(app: Application): String? =
         ?.get(0)
         ?.country
 
-class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
+class MeshCoreViewModel internal constructor(
+    app: Application,
+    private val db: MeshCoreDatabase,
+) : AndroidViewModel(app) {
 
     val prefs = Preferences(app)
 
@@ -132,39 +136,76 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
             UnitSystem.resolve(prefs.units, deviceCountry(app)),
         )
 
-    // MeshCoreService opens the encrypted database first and the handle
-    // is a singleton; resolving the key here too keeps the VM correct if
-    // it ever wins the race.
-    private val db = MeshCoreDatabase.get(
-        app,
-        kotlinx.coroutines.runBlocking {
-            io.github.thatsfguy.meshcore.android.storage.DatabaseKey.passphrase(
-                prefs,
-                io.github.thatsfguy.meshcore.android.storage.KeystoreSecretVault(),
-            )
-        },
-    )
-
     private val _service = MutableStateFlow<MeshCoreService?>(null)
     val service: StateFlow<MeshCoreService?> = _service
+    val serviceStartError = MutableStateFlow<String?>(null)
+    private var serviceReadiness: Job? = null
+    private var bindRequested = false
+    private var cleared = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            _service.value = (binder as MeshCoreService.LocalBinder).service
+            if (cleared || !bindRequested) return
+            serviceReadiness?.cancel()
+            val local = binder as? MeshCoreService.LocalBinder ?: return
+            serviceReadiness = viewModelScope.launch {
+                // onBind can precede the asynchronous storage open. Never
+                // publish the service until its engine and repository exist.
+                combine(local.readyService, local.startupError) { ready, error -> ready to error }
+                    .collect { (ready, error) ->
+                        _service.value = ready
+                        serviceStartError.value = if (ready == null) error else null
+                    }
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
+            serviceReadiness?.cancel()
             _service.value = null
         }
+
+        override fun onBindingDied(name: ComponentName) = releaseBinding()
+
+        override fun onNullBinding(name: ComponentName) = releaseBinding()
     }
 
     init {
-        MeshCoreService.start(app)
-        app.bindService(Intent(app, MeshCoreService::class.java), connection, Context.BIND_AUTO_CREATE)
+        check(db.isOpen) { "The encrypted database must be opened before the application ViewModel" }
+        ensureServiceStarted()
+    }
+
+    /** A foreground visit may retry a prior storage or Android service refusal. */
+    fun ensureServiceStarted() {
+        if (cleared || _service.value != null) return
+        val app = getApplication<Application>()
+        try {
+            MeshCoreService.start(app)
+            if (!bindRequested) {
+                bindRequested = app.bindService(
+                    Intent(app, MeshCoreService::class.java), connection, Context.BIND_AUTO_CREATE,
+                )
+            }
+            if (!bindRequested) serviceStartError.value = "The radio service could not be started."
+        } catch (_: IllegalStateException) {
+            serviceStartError.value = "Android could not start the radio service. Reopen the app to retry."
+        } catch (_: SecurityException) {
+            serviceStartError.value = "Android could not start the radio service. Check the app permissions and retry."
+        }
+    }
+
+    private fun releaseBinding() {
+        serviceReadiness?.cancel()
+        serviceReadiness = null
+        _service.value = null
+        if (bindRequested) {
+            runCatching { getApplication<Application>().unbindService(connection) }
+            bindRequested = false
+        }
     }
 
     override fun onCleared() {
-        runCatching { getApplication<Application>().unbindService(connection) }
+        cleared = true
+        releaseBinding()
         super.onCleared()
     }
 

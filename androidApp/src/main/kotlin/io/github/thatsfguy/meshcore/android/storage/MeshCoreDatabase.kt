@@ -1,14 +1,12 @@
 package io.github.thatsfguy.meshcore.android.storage
 
 import android.content.Context
-import android.util.Log
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import net.zetetic.database.sqlcipher.SQLiteDatabase
-import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.io.File
 
 @Database(
@@ -28,12 +26,7 @@ abstract class MeshCoreDatabase : RoomDatabase() {
     abstract fun neighbours(): NeighbourDao
 
     companion object {
-        private const val TAG = "MeshCoreDb"
         private const val DB_NAME = "meshcore.db"
-
-        /** Used only when an encrypted DB exists but its key is gone —
-         *  the original file is preserved, never opened destructively. */
-        private const val RECOVERY_DB_NAME = "meshcore-nokey.db"
 
         @Volatile private var instance: MeshCoreDatabase? = null
 
@@ -336,47 +329,32 @@ abstract class MeshCoreDatabase : RoomDatabase() {
         }
 
         /**
-         * Open the database, encrypted with [passphrase] when one is
-         * available (see [DatabaseKey]). A pre-existing PLAINTEXT
-         * database is converted in place first, so turning encryption on
-         * never costs the user their history.
-         *
-         * A null [passphrase] means the Keystore was unusable on this
-         * device: we open unencrypted rather than lose data, and the
-         * reason is surfaced in Settings — silently pretending to be
-         * encrypted would be worse than being plainly unencrypted.
+         * Blocking entry point; callers run this on Dispatchers.IO. Key loading,
+         * migration and the first REAL open share one process-wide lock. Nothing
+         * is published until SQLCipher and Room have validated the on-disk store.
          */
-        fun get(context: Context, passphrase: ByteArray? = null): MeshCoreDatabase =
-            instance ?: synchronized(this) {
-                instance ?: build(context.applicationContext, passphrase).also { instance = it }
-            }
+        fun openEncrypted(context: Context): MeshCoreDatabase = instance ?: synchronized(this) {
+            instance ?: openVerified(context.applicationContext).also { instance = it }
+        }
 
-        private fun build(context: Context, passphrase: ByteArray?): MeshCoreDatabase {
-            val dbFile = context.getDatabasePath(DB_NAME)
-            // SQLCipher's JNI must be loaded before ANY of its classes are
-            // used — including the Room open-helper factory, not just the
-            // migration path. If it can't load we have no way to read an
-            // encrypted database, so treat it exactly like a missing key.
-            val cipherReady = passphrase != null &&
-                runCatching { System.loadLibrary("sqlcipher") }.isSuccess
-            val key = if (cipherReady) passphrase else null
-            if (passphrase != null && !cipherReady) {
-                DatabaseKey.markPlaintext(
-                    "SQLCipher native library unavailable on this device — " +
-                        "storage is not encrypted.",
+        private fun openVerified(context: Context): MeshCoreDatabase {
+            var candidate: MeshCoreDatabase? = null
+            var passphrase: ByteArray? = null
+            try {
+                val files = DatabaseMigrationFiles(context.getDatabasePath(DB_NAME))
+                files.checkForHistoricalFiles()
+                passphrase = kotlinx.coroutines.runBlocking {
+                    DatabaseKey.passphrase(Preferences(context), KeystoreSecretVault(), files.mayCreateKey())
+                }
+                // A linkage error is a storage failure, never permission to build
+                // a framework SQLite database or a separate empty recovery store.
+                System.loadLibrary("sqlcipher")
+                val keyText = passphraseText(passphrase)
+                files.prepare(
+                    exportAndVerify = { source, target -> migratePlaintextToEncrypted(source, target, keyText) },
+                    verifyEncrypted = { file -> verifyEncrypted(file, keyText) },
                 )
-                Log.e(TAG, "libsqlcipher failed to load")
-            }
-            val existsPlaintext = DatabaseKey.isPlaintextDatabase(dbFile)
-            val existsEncrypted = dbFile.exists() && dbFile.length() > 0 && !existsPlaintext
-
-            // NO destructive fallbacks anywhere in this builder. Room's
-            // fallbackToDestructiveMigration* would silently DELETE the
-            // user's history on an unexpected schema version (e.g. after
-            // installing an older build). A hard failure is recoverable;
-            // a wiped database is not.
-            fun builderFor(name: String) =
-                Room.databaseBuilder(context, MeshCoreDatabase::class.java, name)
+                candidate = Room.databaseBuilder(context, MeshCoreDatabase::class.java, DB_NAME)
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                         MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8,
@@ -384,136 +362,94 @@ abstract class MeshCoreDatabase : RoomDatabase() {
                         MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17,
                         MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20,
                     )
-
-            if (key == null) {
-                if (existsEncrypted) {
-                    // We cannot decrypt the existing database. Opening it
-                    // would fail (and any destructive fallback would
-                    // destroy it), so leave that file untouched and run
-                    // from a separate one until the key comes back.
-                    DatabaseKey.markPlaintext(
-                        (DatabaseKey.encryptionUnavailableReason ?: "Database key unavailable") +
-                            " The encrypted database has been left intact at $DB_NAME; " +
-                            "this session uses a separate, empty database.",
-                    )
-                    Log.e(TAG, "No key for an encrypted DB — preserving it, using $RECOVERY_DB_NAME")
-                    return builderFor(RECOVERY_DB_NAME).build()
+                    .openHelperFactory(PreservingCipherOpenHelperFactory(keyText))
+                    .build()
+                val opened = candidate.openHelper.writableDatabase
+                opened.query("PRAGMA quick_check").use { result ->
+                    check(result.moveToFirst() && result.getString(0) == "ok" && !result.moveToNext()) {
+                        "Database integrity verification failed"
+                    }
                 }
-                DatabaseKey.markPlaintext(
-                    DatabaseKey.encryptionUnavailableReason
-                        ?: "No database key available — storage is not encrypted.",
+                files.finishAfterVerifiedOpen()
+                DatabaseKey.markEncrypted()
+                return candidate
+            } catch (t: Throwable) {
+                runCatching { candidate?.close() }
+                val unavailable = if (t is StorageUnavailableException) t else StorageUnavailableException(
+                    "Encrypted storage could not be opened. Your history is preserved. Unlock your device and retry; if the problem continues, recovery is required.",
+                    t,
                 )
-                return builderFor(DB_NAME).build()
+                DatabaseKey.markUnavailable(requireNotNull(unavailable.message))
+                // The exception retains diagnostics; UI sees only the safe message.
+                throw unavailable
+            } finally {
+                passphrase?.fill(0)
             }
-
-            if (existsPlaintext) {
-                val migrated = runCatching { migratePlaintextToEncrypted(dbFile, key) }
-                if (migrated.isFailure) {
-                    // The original file is guaranteed untouched by the
-                    // migration's own rollback; carry on unencrypted
-                    // rather than risk the data.
-                    return builderFor(DB_NAME).build()
-                }
-            }
-
-            DatabaseKey.markEncrypted()
-            return builderFor(DB_NAME)
-                .openHelperFactory(SupportOpenHelperFactory(passphraseText(key)))
-                .build()
         }
 
-        /**
-         * The passphrase as printable hex TEXT. SQLCipher's byte[] API
-         * and its `KEY '...'` SQL form both run a KDF over these bytes,
-         * so using one representation everywhere keeps the migration and
-         * the runtime open in agreement.
-         */
+        /** Hex TEXT preserves compatibility with the passphrases used by earlier builds. */
         private fun passphraseText(passphrase: ByteArray): ByteArray =
             passphrase.joinToString("") { "%02x".format(it) }.encodeToByteArray()
 
-        /**
-         * Convert a cleartext database into an encrypted one with
-         * `sqlcipher_export`, then swap it into place. On any failure the
-         * original file is left untouched — history is never destroyed to
-         * satisfy encryption.
-         */
-        private fun migratePlaintextToEncrypted(dbFile: File, passphrase: ByteArray) {
-            val staging = File(dbFile.parentFile, dbFile.name + ".encrypting")
-            val backup = File(dbFile.parentFile, dbFile.name + ".plaintext-backup")
-            val keyText = passphraseText(passphrase)
-            try {
-                staging.delete()
-
-                // 1. Export the cleartext DB into a new encrypted file.
-                //    CREATE_IF_NECESSARY matters: SQLite gives an ATTACHed
-                //    database the MAIN connection's open flags.
-                val plain = SQLiteDatabase.openDatabase(
-                    dbFile.absolutePath, "", null,
-                    SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY, null,
-                )
-                val version = plain.version
-                val expectedTables = plain.rawQuery(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'", null,
-                ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
-
-                val escapedPath = staging.absolutePath.replace("'", "''")
-                // Single-quoted KEY = passphrase (KDF applied), matching how
-                // SupportOpenHelperFactory keys the database at runtime.
-                plain.execSQL(
-                    "ATTACH DATABASE '" + escapedPath + "' AS encrypted KEY '" +
-                        keyText.decodeToString() + "'",
-                )
-                // sqlcipher_export is a SELECT: execSQL refuses it.
-                plain.rawQuery("SELECT sqlcipher_export('encrypted')", null).use { it.moveToFirst() }
-                plain.execSQL("DETACH DATABASE encrypted")
-                plain.close()
-
-                // 2. VERIFY the new file before anything is destroyed: it
-                //    must open with our key and carry the same tables.
-                val verify = SQLiteDatabase.openDatabase(
-                    staging.absolutePath, keyText, null,
-                    SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY, null,
-                )
-                val gotTables = verify.rawQuery(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'", null,
-                ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
-                verify.version = version   // sqlcipher_export drops user_version
-                verify.close()
-                check(gotTables >= expectedTables) {
-                    "encrypted copy has $gotTables tables, expected at least $expectedTables"
+        /** Only the work snapshot is opened for writes; original WAL/journal files stay intact. */
+        private fun migratePlaintextToEncrypted(source: File, target: File, keyText: ByteArray) {
+            val expected: Map<String, Long>
+            val version: Int
+            SQLiteDatabase.openDatabase(
+                source.absolutePath, byteArrayOf(), null,
+                SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+                preserveDatabaseOnCorruption, null,
+            ).use { plain ->
+                verifyIntegrity(plain, encrypted = false)
+                version = plain.version
+                expected = tableCounts(plain)
+                val escapedPath = target.absolutePath.replace("'", "''")
+                plain.execSQL("ATTACH DATABASE '$escapedPath' AS encrypted KEY '${keyText.decodeToString()}'")
+                try {
+                    plain.rawQuery("SELECT sqlcipher_export('encrypted')", null).use { check(it.moveToFirst()) }
+                    // sqlcipher_export intentionally does not copy user_version.
+                    plain.execSQL("PRAGMA encrypted.user_version = $version")
+                } finally {
+                    plain.execSQL("DETACH DATABASE encrypted")
                 }
-
-                // 3. Swap via a BACKUP, never a delete-then-rename: if the
-                //    rename fails we must still have the original.
-                backup.delete()
-                check(dbFile.renameTo(backup)) { "could not set the plaintext database aside" }
-                if (!staging.renameTo(dbFile)) {
-                    // Put the original back exactly as it was.
-                    check(backup.renameTo(dbFile)) { "CRITICAL: could not restore the database" }
-                    error("could not move the encrypted database into place")
+            }
+            SQLiteDatabase.openDatabase(
+                target.absolutePath, keyText, null, SQLiteDatabase.OPEN_READONLY, preserveDatabaseOnCorruption, null,
+            ).use { encrypted ->
+                verifyIntegrity(encrypted, encrypted = true)
+                check(encrypted.version == version && tableCounts(encrypted) == expected) {
+                    "Encrypted export does not match the complete source history"
                 }
+            }
+        }
 
-                // 4. Only now is it safe to drop the old WAL/SHM + backup.
-                File(dbFile.parentFile, dbFile.name + "-wal").delete()
-                File(dbFile.parentFile, dbFile.name + "-shm").delete()
-                backup.delete()
-                Log.i(TAG, "Database migrated to encrypted storage (v$version, $gotTables tables)")
-            } catch (t: Throwable) {
-                staging.delete()
-                // If we got as far as setting the original aside, restore it.
-                if (backup.exists() && !dbFile.exists()) {
-                    if (backup.renameTo(dbFile)) {
-                        Log.w(TAG, "Restored the plaintext database after a failed migration")
-                    } else {
-                        Log.e(TAG, "CRITICAL: plaintext database left at ${backup.name}")
-                    }
+        private fun verifyEncrypted(file: File, keyText: ByteArray) {
+            SQLiteDatabase.openDatabase(
+                file.absolutePath, keyText, null, SQLiteDatabase.OPEN_READONLY, preserveDatabaseOnCorruption, null,
+            ).use { verifyIntegrity(it, encrypted = true) }
+        }
+
+        private fun verifyIntegrity(database: SQLiteDatabase, encrypted: Boolean) {
+            database.rawQuery("PRAGMA quick_check", null).use { cursor ->
+                check(cursor.moveToFirst() && cursor.getString(0) == "ok" && !cursor.moveToNext()) {
+                    "SQLite integrity verification failed"
                 }
-                Log.e(TAG, "Plaintext to encrypted migration failed", t)
-                DatabaseKey.markPlaintext(
-                    "Could not migrate the existing database to encrypted storage " +
-                        "(${t::class.simpleName}); it remains unencrypted and intact.",
-                )
-                throw t
+            }
+            if (encrypted) database.rawQuery("PRAGMA cipher_integrity_check", null).use { cursor ->
+                check(!cursor.moveToFirst()) { "SQLCipher integrity verification failed" }
+            }
+        }
+
+        private fun tableCounts(database: SQLiteDatabase): Map<String, Long> {
+            val tables = database.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", null,
+            ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+            return tables.associateWith { name ->
+                val quoted = name.replace("\"", "\"\"")
+                database.rawQuery("SELECT COUNT(*) FROM \"$quoted\"", null).use { cursor ->
+                    check(cursor.moveToFirst())
+                    cursor.getLong(0)
+                }
             }
         }
     }

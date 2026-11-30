@@ -5,9 +5,16 @@ import io.github.thatsfguy.meshcore.presentation.Inbox
 import android.os.Bundle
 import kotlinx.coroutines.flow.MutableStateFlow
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
@@ -23,15 +30,28 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.core.content.ContextCompat
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -81,6 +101,13 @@ import io.github.thatsfguy.meshcore.android.ui.theme.MeshCoreTheme
 
 class MainActivity : ComponentActivity() {
 
+    private val storageGate: StorageGateViewModel by viewModels()
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            storageGate.retry()
+        }
+    }
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
 
@@ -99,9 +126,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!BlePermissions.allGranted(this)) {
-            permissionLauncher.launch(BlePermissions.required())
-        }
+        ContextCompat.registerReceiver(
+            this,
+            unlockReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_USER_UNLOCKED)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         // osmdroid's configuration is a process-wide singleton, and a
         // MapView built before it is set never receives a tile — it
         // shows an empty grid indistinguishable from "tiles are off".
@@ -115,18 +148,58 @@ class MainActivity : ComponentActivity() {
         // original intent, and replaying its link would ask again.
         if (savedInstanceState == null) incomingLink.value = linkFrom(intent)
         setContent {
-            val vm: MeshCoreViewModel = viewModel()
-            val theme by vm.prefs.themeFlow.collectAsStateWithLifecycle()
-            MeshCoreTheme(
-                darkTheme = when (theme) {
-                    "dark" -> true
-                    "light" -> false
-                    else -> androidx.compose.foundation.isSystemInDarkTheme()
-                },
-            ) {
-                AppShell(vm, openThread, incomingLink)
+            val storage by storageGate.state.collectAsStateWithLifecycle()
+            when (val current = storage) {
+                is StorageOpenState.Ready -> {
+                    // The default AndroidViewModel factory cannot construct this
+                    // VM: a validated database must be supplied explicitly.
+                    val factory = remember(current.value) {
+                        object : ViewModelProvider.Factory {
+                            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                                require(modelClass == MeshCoreViewModel::class.java)
+                                @Suppress("UNCHECKED_CAST")
+                                return MeshCoreViewModel(application, current.value) as T
+                            }
+                        }
+                    }
+                    val vm: MeshCoreViewModel = viewModel(factory = factory)
+                    val owner = LocalLifecycleOwner.current
+                    DisposableEffect(owner, vm) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_RESUME) vm.ensureServiceStarted()
+                        }
+                        owner.lifecycle.addObserver(observer)
+                        onDispose { owner.lifecycle.removeObserver(observer) }
+                    }
+                    LaunchedEffect(vm) {
+                        if (!BlePermissions.allGranted(this@MainActivity)) {
+                            permissionLauncher.launch(BlePermissions.required())
+                        }
+                    }
+                    val theme by vm.prefs.themeFlow.collectAsStateWithLifecycle()
+                    MeshCoreTheme(
+                        darkTheme = when (theme) {
+                            "dark" -> true
+                            "light" -> false
+                            else -> androidx.compose.foundation.isSystemInDarkTheme()
+                        },
+                    ) { AppShell(vm, openThread, incomingLink) }
+                }
+                else -> MeshCoreTheme {
+                    StorageUnavailableScreen(storage, storageGate::retry)
+                }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        storageGate.retry()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(unlockReceiver)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -153,6 +226,30 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable
+private fun StorageUnavailableScreen(state: StorageOpenState<*>, retry: () -> Unit) {
+    Surface(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("Encrypted storage", style = MaterialTheme.typography.headlineSmall)
+            when (state) {
+                StorageOpenState.Opening -> {
+                    CircularProgressIndicator()
+                    Text("Opening encrypted storage…")
+                }
+                is StorageOpenState.Unavailable -> {
+                    Text(state.message)
+                    Button(onClick = retry) { Text("Retry") }
+                }
+                is StorageOpenState.Ready -> Unit
+            }
+        }
+    }
+}
+
 private data class Tab(
     val route: String,
     val label: String,
@@ -169,6 +266,14 @@ private fun AppShell(
 ) {
     val nav = rememberNavController()
     val snackbar = remember { SnackbarHostState() }
+    val serviceError by vm.serviceStartError.collectAsStateWithLifecycle()
+    LaunchedEffect(serviceError) {
+        serviceError?.let {
+            if (snackbar.showSnackbar(it, actionLabel = "Retry") ==
+                androidx.compose.material3.SnackbarResult.ActionPerformed
+            ) vm.ensureServiceStarted()
+        }
+    }
 
     // A tapped meshcore:// link: decoded into the same confirmations a
     // scanned QR code gets (hosted below by ScanConfirmations).

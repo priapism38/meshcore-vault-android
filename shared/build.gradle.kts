@@ -3,7 +3,7 @@ import org.jetbrains.kotlin.gradle.plugin.mpp.apple.XCFramework
 
 plugins {
     kotlin("multiplatform")
-    id("com.android.library")
+    id("com.android.kotlin.multiplatform.library")
     kotlin("plugin.serialization")
 }
 
@@ -11,9 +11,17 @@ kotlin {
     // No `jvmToolchain(17)` pin — run on whatever JDK (>=17) is present and
     // pin the *output* bytecode to 17 (same F-Droid-friendly setup as
     // reticulum-mobile-app).
-    androidTarget {
+    android {
+        namespace = "io.github.thatsfguy.meshcore.shared"
+        compileSdk {
+            version = release(37) { minorApiLevel = 1 }
+        }
+        minSdk = 26  // Android 8.0 — BLE APIs stable
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
+        }
+        withHostTest {
+            isReturnDefaultValues = true
         }
     }
 
@@ -60,49 +68,34 @@ kotlin {
     }
 
     sourceSets {
-        val commonMain by getting {
+        getByName("commonMain") {
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
                 implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.6.1")
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
             }
         }
-        val commonTest by getting {
+        getByName("commonTest") {
             dependencies {
                 implementation(kotlin("test"))
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
             }
         }
-        val androidMain by getting {
+        getByName("androidMain") {
             dependencies {
                 // Bouncy Castle for Ed25519 (advert verify, identity keygen)
-                implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+                implementation("org.bouncycastle:bcprov-jdk18on:1.87")
             }
         }
-        val androidUnitTest by getting {
+        getByName("androidHostTest") {
+            // Preserve the established test paths while using the new KMP host target.
+            kotlin.srcDir("src/androidUnitTest/kotlin")
             dependencies {
                 implementation(kotlin("test"))
                 implementation(kotlin("test-junit"))
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
                 implementation("junit:junit:4.13.2")
             }
-        }
-    }
-}
-
-android {
-    namespace = "io.github.thatsfguy.meshcore.shared"
-    compileSdk = 34
-    defaultConfig {
-        minSdk = 26  // Android 8.0 — BLE APIs stable
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-    testOptions {
-        unitTests {
-            isReturnDefaultValues = true
         }
     }
 }

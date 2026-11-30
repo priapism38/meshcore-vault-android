@@ -15,19 +15,21 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Binder
 import android.os.Build
+import io.github.thatsfguy.meshcore.android.platform.hasRadioNetworkPermission
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import io.github.thatsfguy.meshcore.presentation.Inbox
 import io.github.thatsfguy.meshcore.protocol.MessageNotice
-import io.github.thatsfguy.meshcore.android.BuildConfig
 import io.github.thatsfguy.meshcore.android.MainActivity
 import io.github.thatsfguy.meshcore.android.R
+import io.github.thatsfguy.meshcore.android.StorageReadiness
 import io.github.thatsfguy.meshcore.android.storage.DiagnosticsLog
 import io.github.thatsfguy.meshcore.android.storage.KeystoreSecretVault
 import io.github.thatsfguy.meshcore.android.storage.MeshCoreDatabase
 import io.github.thatsfguy.meshcore.android.storage.MessageRepository
 import io.github.thatsfguy.meshcore.android.storage.Preferences
 import io.github.thatsfguy.meshcore.android.storage.SecretsRepository
+import io.github.thatsfguy.meshcore.android.storage.StorageUnavailableException
 import io.github.thatsfguy.meshcore.engine.EngineState
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.platform.BleTransport
@@ -42,12 +44,15 @@ import io.github.thatsfguy.meshcore.transport.TcpInterface
 import io.github.thatsfguy.meshcore.transport.Transport
 import io.github.thatsfguy.meshcore.transport.TransportState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service that owns the radio link: one engine, one active
@@ -61,11 +66,19 @@ import kotlinx.coroutines.launch
 class MeshCoreService : Service() {
 
     inner class LocalBinder : Binder() {
-        val service: MeshCoreService get() = this@MeshCoreService
+        val readyService: StateFlow<MeshCoreService?> get() = _readyService
+        val startupError: StateFlow<String?> get() = _startupError
     }
 
+    private val _readyService = MutableStateFlow<MeshCoreService?>(null)
     private val binder = LocalBinder()
     override fun onBind(intent: Intent?): IBinder = binder
+    private var startupJob: Job? = null
+    private var foregroundStarted = false
+    private var usbReceiverRegistered = false
+    @Volatile private var destroyed = false
+    private val lifecycleLock = Any()
+    private val isReady: Boolean get() = !destroyed && _readyService.value != null
 
     lateinit var scope: CoroutineScope
         private set
@@ -88,6 +101,7 @@ class MeshCoreService : Service() {
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError
+    private val _startupError = MutableStateFlow<String?>(null)
 
     private var supervisor: ReconnectSupervisor? = null
     private var currentMemory: ConnectionMemory? = null
@@ -111,19 +125,74 @@ class MeshCoreService : Service() {
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         prefs = Preferences(this)
         diagnostics = DiagnosticsLog(prefs)
+        openStorageAndStart()
+    }
+
+    private fun openStorageAndStart() {
+        if (destroyed || isReady || startupJob?.isActive == true) return
+        _startupError.value = null
+        // Meet Android's foreground-service deadline before doing any key or
+        // database IO. The placeholder notification contains no user data.
+        if (!foregroundStarted) {
+            if (!startAsForeground()) {
+                _lastError.value = "Android could not start the radio service. Reopen the app to retry."
+                _startupError.value = _lastError.value
+                stopSelf()
+                return
+            }
+            foregroundStarted = true
+        }
+        startupJob = scope.launch(Dispatchers.Main.immediate) {
+            val db = try {
+                withContext(Dispatchers.IO) { MeshCoreDatabase.openEncrypted(this@MeshCoreService) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (unavailable: Exception) {
+                _lastError.value = if (unavailable is StorageUnavailableException) {
+                    unavailable.message ?: StorageReadiness.UNAVAILABLE_MESSAGE
+                } else {
+                    StorageReadiness.UNAVAILABLE_MESSAGE
+                }
+                _startupError.value = _lastError.value
+                diagnostics.log("Service", "Encrypted storage unavailable; radio service stopped")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                foregroundStarted = false
+                stopSelf()
+                return@launch
+            }
+            // withContext checks cancellation on return. Also guard the
+            // lifecycle explicitly so a late open cannot resurrect a service.
+            if (destroyed) return@launch
+            initializeRuntime(db)
+            _readyService.value = this@MeshCoreService
+            _lastError.value = null
+            _startupError.value = null
+            // The initial command was nonsticky while storage was opening.
+            // Refresh the restart policy only now that this foreground
+            // service is fully usable; a system restart must pass the same
+            // storage gate again before reconnecting or draining messages.
+            try {
+                startService(Intent(this@MeshCoreService, MeshCoreService::class.java))
+            } catch (_: IllegalStateException) {
+                diagnostics.log("Service", "Android refused automatic service restart")
+            } catch (_: SecurityException) {
+                diagnostics.log("Service", "Android refused automatic service restart")
+            }
+            prefs.resolveReconnect()?.let { memory ->
+                diagnostics.log("Service", "Auto-reconnecting to remembered ${memory.kind}")
+                connect(memory)
+            }
+        }
+    }
+
+    /** Only called after the encrypted database has opened and validated. */
+    private fun initializeRuntime(db: MeshCoreDatabase) {
         secrets = SecretsRepository(prefs, KeystoreSecretVault())
         engine = MeshCoreEngine(
             scope = scope,
             crypto = androidCryptoProvider(),
             nowSeconds = { System.currentTimeMillis() / 1000 },
-            log = {
-                diagnostics.log("Engine", it)
-                // Debug builds also tee to Logcat. The in-app log is
-                // off by default and redaction-aware, which is right for
-                // shipping and useless when you are trying to see why a
-                // packet did not turn into a row.
-                if (BuildConfig.DEBUG) android.util.Log.i("MCH-Engine", it)
-            },
+            log = { diagnostics.log("Engine", it) },
         )
         // The phone's region lives in the radio's RAM; restore it so the
         // handshake re-asserts it, and keep what the user sets.
@@ -131,20 +200,13 @@ class MeshCoreService : Service() {
         scope.launch {
             engine.floodScopeRegion.collect { if (it != null) prefs.floodScope = it }
         }
-        // The DB is opened encrypted with a Keystore-sealed passphrase.
-        // Blocking here is deliberate and brief (one Keystore unseal):
-        // nothing may touch the database before the key is resolved.
-        val vault = KeystoreSecretVault()
-        val dbKey = kotlinx.coroutines.runBlocking {
-            io.github.thatsfguy.meshcore.android.storage.DatabaseKey.passphrase(prefs, vault)
-        }
-        repository = MessageRepository(MeshCoreDatabase.get(this, dbKey), secrets, scope)
+        repository = MessageRepository(db, secrets, scope)
         repository.start(engine)
         // The block/filter sets are read on every inbound message, so
         // they live on the repository rather than behind a prefs lookup
         // in the hot path. Refreshed whenever the app could have changed
         // them (see refreshBlockLists).
-        refreshBlockLists()
+        applyBlockLists()
 
         scope.launch {
             engine.selfInfo.collect { info ->
@@ -219,20 +281,7 @@ class MeshCoreService : Service() {
             IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        if (!startAsForeground()) {
-            // Refused (see startAsForeground). Running on as a plain
-            // background service would only get the process killed again
-            // mid-connection; stop cleanly, and the app starts the service
-            // again the next time it is opened, from the foreground.
-            stopSelf()
-            return
-        }
-
-        // Cold-start auto-reconnect from the persisted last connection.
-        prefs.resolveReconnect()?.let { memory ->
-            diagnostics.log("Service", "Auto-reconnecting to remembered ${memory.kind}")
-            connect(memory)
-        }
+        usbReceiverRegistered = true
     }
 
     /**
@@ -241,16 +290,39 @@ class MeshCoreService : Service() {
      * every inbound message, so they are cached rather than looked up.
      */
     fun refreshBlockLists() {
+        if (!isReady) return
+        applyBlockLists()
+    }
+
+    private fun applyBlockLists() {
         repository.blockedKeys = prefs.blockedKeys
         repository.filteredChannelNames = prefs.filteredChannelNames
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        openStorageAndStart()
+        // A failed cold start must wait for an explicit foreground retry,
+        // rather than being restarted into the same locked-storage failure.
+        return if (isReady) START_STICKY else START_NOT_STICKY
+    }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(usbDetachReceiver) }
-        supervisor?.stop()
+        synchronized(lifecycleLock) {
+            destroyed = true
+            _readyService.value = null
+            startupJob?.cancel()
+            supervisor?.stop()
+            supervisor = null
+            if (::engine.isInitialized) engine.detach()
+            _activeTransport.value = null
+        }
+        if (usbReceiverRegistered) {
+            unregisterReceiver(usbDetachReceiver)
+            usbReceiverRegistered = false
+        }
         scope.cancel()
+        if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundStarted = false
         super.onDestroy()
     }
 
@@ -259,6 +331,7 @@ class MeshCoreService : Service() {
     // ------------------------------------------------------------------
 
     fun connect(memory: ConnectionMemory) {
+        if (!isReady) return
         // Per-transport enable toggles gate every path (SCOPE.md): a
         // disabled transport is never constructed at all.
         val allowed = when (memory) {
@@ -267,6 +340,10 @@ class MeshCoreService : Service() {
         }
         if (!allowed) {
             _lastError.value = "${memory.kind.uppercase()} transport is disabled in Settings"
+            return
+        }
+        if (memory is ConnectionMemory.Tcp && !hasRadioNetworkPermission(this)) {
+            _lastError.value = "Local network access is required. Tap Connect to grant it."
             return
         }
         currentMemory = memory
@@ -282,6 +359,7 @@ class MeshCoreService : Service() {
     }
 
     fun connectUsb(device: UsbDevice) {
+        if (!isReady) return
         if (!prefs.usbEnabled) {
             _lastError.value = "USB transport is disabled in Settings"
             return
@@ -297,6 +375,7 @@ class MeshCoreService : Service() {
     }
 
     fun disconnect() {
+        if (!isReady) return
         supervisor?.stop()
         supervisor = null
         currentMemory = null
@@ -343,14 +422,18 @@ class MeshCoreService : Service() {
      * fake transports without a radio or an emulator.
      */
     private fun startSupervisor(factory: (ReconnectAttempt) -> Transport) {
+        if (!isReady) return
         supervisor?.stop()
         engine.detach()
         supervisor = ReconnectSupervisor(
             scope = scope,
             build = factory,
             onTransport = { raw, forEngine ->
-                _activeTransport.value = raw
-                engine.attach(forEngine)
+                synchronized(lifecycleLock) {
+                    if (!isReady) throw CancellationException("Radio service stopped")
+                    _activeTransport.value = raw
+                    engine.attach(forEngine)
+                }
             },
             onError = { _lastError.value = it },
             log = { diagnostics.log("Service", it) },
@@ -410,6 +493,7 @@ class MeshCoreService : Service() {
      * two-minute progress bar.
      */
     suspend fun <T> withRadioHandedOver(block: suspend (UpdateHandover) -> T): T {
+        if (!isReady) throw CancellationException("The radio service is not ready")
         val memory = currentMemory
         supervisor?.stop()
         supervisor = null
@@ -444,7 +528,7 @@ class MeshCoreService : Service() {
             // Come back on the same connection the user had. The node
             // may still be rebooting, which is what the supervisor's
             // backoff is for.
-            if (memory != null) {
+            if (memory != null && isReady) {
                 currentMemory = memory
                 diagnostics.log("Firmware", "Reconnecting after the firmware update")
                 startSupervisor { attempt -> buildTransport(memory, attempt) }
@@ -464,7 +548,7 @@ class MeshCoreService : Service() {
      * app-mode DFU service.
      */
     fun offersFirmwareUpdates(): Boolean =
-        (_activeTransport.value as? BootloaderCapableTransport)?.offersFirmwareUpdates() == true
+        isReady && (_activeTransport.value as? BootloaderCapableTransport)?.offersFirmwareUpdates() == true
 
     private class BootloaderJump(
         private val capable: BootloaderCapableTransport,
@@ -531,24 +615,16 @@ class MeshCoreService : Service() {
                 MSG_CHANNEL, "Messages", NotificationManager.IMPORTANCE_HIGH,
             ).apply { description = "Incoming mesh messages" },
         )
-        val notification = buildNotification("Not connected")
+        val notification = buildNotification("Opening encrypted storage…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // Declare only the FGS types whose runtime permissions are
-            // actually granted (connectedDevice needs BLUETOOTH_CONNECT
-            // on 14+; TCP-only users may have denied it).
-            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
-            startForeground(NOTIF_ID, notification, types)
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
             startForeground(NOTIF_ID, notification)
         }
     }
 
-    private fun updateNotification(state: EngineState) {
+    private fun updateNotification(state: EngineState) = synchronized(lifecycleLock) {
+        if (destroyed || !foregroundStarted) return@synchronized
         val label = _connectionLabel.value
         val text = when (state) {
             EngineState.Ready -> "Connected to ${label ?: "radio"}"
@@ -585,6 +661,7 @@ class MeshCoreService : Service() {
         senderName: String?,
         text: String,
     ) {
+        if (!isReady) return
         // Each early return says why in the diagnostics log: a silent
         // phone otherwise gives no way to tell a setting from a defect.
         fun skip(reason: String) = diagnostics.log("Inbox", "not notifying: $reason")
@@ -661,8 +738,12 @@ class MeshCoreService : Service() {
             )
             .build()
 
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-            .notify(messageNotificationId(kind, peerKey), notification)
+        synchronized(lifecycleLock) {
+            if (isReady) {
+                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                    .notify(messageNotificationId(kind, peerKey), notification)
+            }
+        }
     }
 
     /**
@@ -677,6 +758,7 @@ class MeshCoreService : Service() {
      */
     /** Run an auto-add pass now — after the rules change in settings. */
     fun autoAddUsefulRepeatersNow() {
+        if (!isReady) return
         scope.launch { repository.autoAddUsefulRepeaters(engine) }
     }
 

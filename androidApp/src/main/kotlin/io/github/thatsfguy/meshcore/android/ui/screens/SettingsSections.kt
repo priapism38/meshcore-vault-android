@@ -1,6 +1,12 @@
 package io.github.thatsfguy.meshcore.android.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import android.Manifest
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import io.github.thatsfguy.meshcore.android.platform.hasRadioNetworkPermission
+import io.github.thatsfguy.meshcore.transport.ConnectionMemory
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import io.github.thatsfguy.meshcore.android.platform.PortraitCaptureActivity
@@ -783,10 +789,6 @@ internal fun AppearanceSection(vm: MeshCoreViewModel) {
 
 @Composable
 internal fun PrivacySection(vm: MeshCoreViewModel) {
-    // Storage encryption status — if the Keystore failed, the user must
-    // know the database is NOT encrypted rather than assume it is. This
-    // is also surfaced on the hub tile, because it is the one thing here
-    // nobody should have to open a page to discover.
     val dbWarning = io.github.thatsfguy.meshcore.android.storage.DatabaseKey
         .encryptionUnavailableReason
     if (dbWarning == null) {
@@ -957,7 +959,27 @@ private fun ChannelDatagramTool(vm: MeshCoreViewModel) {
 // ----------------------------------------------------------------------
 
 @Composable
+private fun rememberNetworkRadioConnect(): (() -> Unit) -> Unit {
+    val context = LocalContext.current
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val connect = pending
+        pending = null
+        if (granted) connect?.invoke()
+        else Toast.makeText(context, "Allow Nearby devices in app settings to connect to a network radio.", Toast.LENGTH_LONG).show()
+    }
+    return { connect ->
+        if (hasRadioNetworkPermission(context)) connect()
+        else {
+            pending = connect
+            request.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        }
+    }
+}
+
+@Composable
 internal fun SavedNodesList(vm: MeshCoreViewModel) {
+    val networkConnect = rememberNetworkRadioConnect()
     var refresh by remember { mutableIntStateOf(0) }
     val nodes = remember(refresh) { vm.prefs.savedNodes() }
     if (nodes.isEmpty()) return
@@ -980,7 +1002,10 @@ internal fun SavedNodesList(vm: MeshCoreViewModel) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                TextButton(onClick = { vm.connectSaved(node) }) { Text("Connect") }
+                TextButton(onClick = {
+                    if (node.kind == ConnectionMemory.KIND_TCP) networkConnect { vm.connectSaved(node) }
+                    else vm.connectSaved(node)
+                }) { Text("Connect") }
                 // "Remove", not "Forget". Android's Bluetooth settings has
                 // a "Forget device" that drops the PAIRING; this only drops
                 // the app's list entry. Sharing the word sent someone
@@ -1048,6 +1073,7 @@ fun TcpSternWarningDialog(onAccept: () -> Unit, onCancel: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddNodeSheet(vm: MeshCoreViewModel, tcpEnabled: Boolean, onDismiss: () -> Unit) {
+    val networkConnect = rememberNetworkRadioConnect()
     val context = androidx.compose.ui.platform.LocalContext.current
     var discovered by remember {
         mutableStateOf(listOf<io.github.thatsfguy.meshcore.android.platform.DiscoveredDevice>())
@@ -1161,8 +1187,10 @@ fun AddNodeSheet(vm: MeshCoreViewModel, tcpEnabled: Boolean, onDismiss: () -> Un
                 TextButton(onClick = {
                     val p = port.toIntOrNull()
                     if (host.isNotBlank() && p != null && p in 1..65535) {
-                        vm.connectTcp(host.trim(), p)
-                        onDismiss()
+                        networkConnect {
+                            vm.connectTcp(host.trim(), p)
+                            onDismiss()
+                        }
                     }
                 }) { Text("Connect (unencrypted)") }
             } else {

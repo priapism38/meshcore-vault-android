@@ -1,7 +1,7 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
-    kotlin("android")
-    id("org.jetbrains.compose")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
 }
@@ -28,12 +28,14 @@ fun gitDerivedVersion(): Pair<String, Int>? {
 
 android {
     namespace = "io.github.thatsfguy.meshcore.android"
-    compileSdk = 34
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "io.github.thatsfguy.meshcore.native"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val gitVersion = gitDerivedVersion()
         versionName = (project.findProperty("versionName") as? String)
@@ -42,24 +44,11 @@ android {
         versionCode = (project.findProperty("versionCode") as? String)?.toInt()
             ?: gitVersion?.second
             ?: 1
-
-        // SQLCipher statically links OpenSSL + SQLite, so libsqlcipher.so
-        // is ~5 MB PER ABI — shipping all four took the APK from 14 MB to
-        // 31 MB, and 11 MB of that is x86/x86_64 that no phone runs. ARM
-        // only: arm64 for every current device, armeabi-v7a for old 32-bit
-        // ones. (Consequence: no x86_64 emulator/Chromebook builds. The
-        // project has no instrumented tests, so CI is unaffected.)
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     val releaseKeystore = System.getenv("RELEASE_KEYSTORE")
@@ -81,12 +70,20 @@ android {
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
+            // Keep release size bounded: SQLCipher bundles SQLite and OpenSSL per ABI.
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
         // Distinct applicationId so a debug build installs side-by-side
         // with a release install.
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            // Include the x86_64 emulator for on-device Compose and native DB tests.
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            }
         }
     }
 
@@ -103,6 +100,12 @@ android {
     // Export Room schemas for diffing across migrations.
     ksp {
         arg("room.schemaLocation", "$projectDir/schemas")
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
@@ -133,13 +136,13 @@ dependencies {
     // item #1). Adds ~4 MB of native libs; the tradeoff is deliberate:
     // message history, contacts and GPS were previously cleartext SQLite
     // protected only by file-based encryption.
-    implementation("net.zetetic:sqlcipher-android:4.6.1")
-    implementation("androidx.sqlite:sqlite-ktx:2.4.0")
+    implementation("net.zetetic:sqlcipher-android:4.20.0")
+    implementation("androidx.sqlite:sqlite-ktx:2.7.1")
 
     // Room
-    implementation("androidx.room:room-runtime:2.6.1")
-    implementation("androidx.room:room-ktx:2.6.1")
-    ksp("androidx.room:room-compiler:2.6.1")
+    implementation("androidx.room:room-runtime:2.8.5")
+    implementation("androidx.room:room-ktx:2.8.5")
+    ksp("androidx.room:room-compiler:2.8.5")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // Already inside the APK via :shared, which declares it as an
@@ -156,14 +159,18 @@ dependencies {
     // every source pin guarding it passed through five separate reports
     // of a thread opening in the wrong place. See ThreadListScrollTest.
     androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.7.6")
-    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:core:1.7.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test:rules:1.7.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
     debugImplementation("androidx.compose.ui:ui-test-manifest:1.7.6")
 
     testImplementation(kotlin("test"))
     testImplementation(kotlin("test-junit"))
     testImplementation("junit:junit:4.13.2")
-    testImplementation("androidx.room:room-testing:2.6.1")
-    testImplementation("org.robolectric:robolectric:4.13")
-    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.room:room-testing:2.8.5")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.test:core:1.7.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 }

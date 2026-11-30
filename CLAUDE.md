@@ -64,7 +64,7 @@ Layout:
   iosMain (TCP + CommonCrypto; Ed25519 bridged to CryptoKit 2026-08-06 via
   `shared/iosCryptoBridge/` + cinterop — written but NOT yet proven by a green
   iOS CI run, which is the only thing that compiles it).
-  Tests: `./gradlew :shared:testDebugUnitTest` — protocol vectors + fake-radio engine tests.
+  Tests: `./gradlew :shared:testAndroidHostTest` — protocol vectors + fake-radio engine tests.
 - **`androidApp/`** — Room DB (sealed PSKs), KeystoreSecretVault, MeshCoreService
   (foreground + reconnect supervisor), MeshCoreViewModel, Compose screens (chats,
   conversation, nodes+detail, osmdroid map, repeater admin, settings incl. stern TCP
@@ -283,7 +283,7 @@ channels as obfuscated (AES-ECB + 2-byte MAC), not secure.
 **Everything fixed or added gets tests.** This is the user's explicit instruction, not a
 nice-to-have, and it has repeatedly paid for itself:
 
-- `JAVA_HOME=/home/robw/android-tools/jdk ./gradlew :shared:testDebugUnitTest
+- `JAVA_HOME=/home/robw/android-tools/jdk ./gradlew :shared:testAndroidHostTest
   :androidApp:testDebugUnitTest` — ~280 tests, seconds to run. Run it before claiming
   anything works.
 - **A parser tested against captured frames proves nothing about the builder.** The
@@ -486,7 +486,7 @@ way; scrolls do not animate, and that is the right trade.
   tagging.
 
 - KMP + Gradle. Build/test: `JAVA_HOME=/home/robw/android-tools/jdk ./gradlew
-  :shared:testDebugUnitTest :androidApp:testDebugUnitTest :androidApp:assembleDebug`.
+  :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug`.
 - Git identity for this repo: `thatSFguy` / `rob@woodhousellc.com`. Private repo
   `github.com/thatSFguy/meshcore-mobile-app` (remote `origin`, branch `main`).
 - Never commit secrets/signing keys (see `.gitignore`).

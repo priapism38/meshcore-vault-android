@@ -753,18 +753,24 @@ class Preferences(context: Context) {
 
     fun getSealed(key: String): String? = prefs.getString("sealed_$key", null)
 
+    /** Database creation must not outlive an asynchronous write of its only key. */
+    internal fun putSealedDurably(key: String, sealedB64: String): Boolean =
+        prefs.edit().putString("sealed_$key", sealedB64).commit()
+
     fun sealedKeys(prefix: String): List<String> =
         prefs.all.keys.filter { it.startsWith("sealed_$prefix") }
             .map { it.removePrefix("sealed_") }
 
     /**
-     * Drop every sealed blob (purge, PARITY §1). The Keystore key itself
-     * is left alone: it also wraps the message database, and destroying
-     * it would take rows this purge deliberately isn't touching.
+     * Drop stored secrets (purge, PARITY §1), retaining the database key
+     * wrapper and its Keystore key. Removing either would orphan history
+     * that this purge deliberately isn't touching.
      */
     fun clearAllSealed() {
         val editor = prefs.edit()
-        for (key in prefs.all.keys.filter { it.startsWith("sealed_") }) editor.remove(key)
+        for (key in prefs.all.keys.filter { it.startsWith("sealed_") && it != "sealed_db_passphrase" }) {
+            editor.remove(key)
+        }
         editor.apply()
     }
 }
