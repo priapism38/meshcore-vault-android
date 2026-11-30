@@ -84,7 +84,7 @@ emulator_pid=$!
 # Protect against an adb connection arriving before Android or user storage is ready.
 timeout 5m adb wait-for-device
 timeout 8m bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]] && adb shell am get-started-user-state 0 | grep -q RUNNING_UNLOCKED; do sleep 3; done'
-timeout 60s adb shell am wait-for-broadcast-idle
+timeout 120s adb shell am wait-for-broadcast-barrier
 adb shell input keyevent KEYCODE_WAKEUP
 timeout 60s bash -c 'until adb shell wm dismiss-keyguard; do sleep 2; done'
 if [[ "$screen_lock" == pin ]]; then
@@ -108,7 +108,7 @@ adb shell svc power stayon true
 } | tee "$log_dir/runtime.txt"
 adb install -t "$apk_dir/new/app.apk"
 adb install -t "$apk_dir/new/test.apk"
-timeout 60s adb shell am wait-for-broadcast-idle
+timeout 120s adb shell am wait-for-broadcast-barrier
 
 # This class verifies Build.VERSION.SDK_INT_FULL on-device and the actual
 # credential state before checking SQLCipher/Room, Keystore and permissions.
@@ -157,7 +157,7 @@ adb shell dumpsys package "$app_package" > "$log_dir/package-before-upgrade.txt"
 adb install -r -t "$apk_dir/new/app.apk"
 adb install -r -t "$apk_dir/new/test.apk"
 adb shell dumpsys package "$app_package" > "$log_dir/package-after-upgrade.txt"
-timeout 60s adb shell am wait-for-broadcast-idle
+timeout 120s adb shell am wait-for-broadcast-barrier
 run_instrumentation "$test_class#installedUpgradeRealStorage" results-installed-upgrade.txt
 printf 'Assertions passed Android %s / %s: exact SDK_INT_FULL=%s verified by instrumentation\n' \
   "$expected_api" "$screen_lock" "$expected_full"
