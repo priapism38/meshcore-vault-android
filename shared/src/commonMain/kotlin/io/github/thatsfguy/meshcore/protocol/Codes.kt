@@ -58,6 +58,7 @@ object Codes {
      *  companion_radio/MyMesh.cpp:1940-1966. */
     const val CMD_SET_DEFAULT_FLOOD_SCOPE = 63
     const val CMD_GET_DEFAULT_FLOOD_SCOPE = 64
+    const val CMD_SEND_RAW_PACKET = 65
 
     // Text message types
     const val TXT_TYPE_PLAIN = 0

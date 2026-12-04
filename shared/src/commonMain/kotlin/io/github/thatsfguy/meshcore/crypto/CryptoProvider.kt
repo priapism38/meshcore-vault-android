@@ -21,13 +21,28 @@ interface CryptoProvider {
 
     /**
      * AES-128-ECB decrypt (no padding). [ciphertext] length must be a
-     * multiple of 16. Used ONLY for MeshCore channel payloads — ECB is a
+     * multiple of 16. Used ONLY for MeshCore wire payloads — ECB is a
      * protocol-mandated weakness, not a choice (MESHCORE_PROTOCOL.md §10).
      */
     fun aesEcbDecrypt(key16: ByteArray, ciphertext: ByteArray): ByteArray
 
-    /** AES-128-ECB encrypt (no padding); test-vector construction only. */
+    /** AES-128-ECB encrypt (no padding); MeshCore wire compatibility only. */
     fun aesEcbEncrypt(key16: ByteArray, plaintext: ByteArray): ByteArray
+
+    /** False unless strict MeshCore Ed25519-to-X25519 agreement is implemented. */
+    val supportsMeshCoreKeyAgreement: Boolean get() = false
+
+    /**
+     * MeshCore static-key agreement: SHA512([seed])[0..31], clamped, with
+     * the peer's full Ed25519 public key converted to Montgomery form.
+     * Reject noncanonical, non-prime-subgroup and identity points, and
+     * all-zero agreement. Null on invalid inputs or unsupported platforms.
+     *
+     * The returned 32-byte secret belongs to the caller and must be wiped
+     * after the operation. Do not cache it or send it to a radio. This is
+     * not peer authentication: the caller must authenticate the full key.
+     */
+    fun meshCoreSharedSecret(seed: ByteArray, peerPublicKey: ByteArray): ByteArray? = null
 
     /** Generate a 32-byte Ed25519 seed from a CSPRNG. */
     fun generateEd25519Seed(): ByteArray

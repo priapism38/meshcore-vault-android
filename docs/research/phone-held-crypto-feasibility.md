@@ -2,7 +2,30 @@
 
 Research date: 2026-12-04.
 
-**Status: research only. No runtime code, dependency, firmware, key, radio setting, or release is changed by this document. There is no working phone-only messaging mode in this branch yet.**
+**Branch status.** An Android host-test foundation now implements fresh phone-held identities, signed zero-hop advertisements and encrypted zero-hop direct messages. The app still uses its existing companion messaging flow. The experiment has no UI switch or live transport binding.
+
+## Running the foundation locally
+
+From this branch on Windows, run the focused tests with `.\gradlew.bat :shared:testAndroidHostTest --tests "*PhoneHeld*"`. Run both host suites with `.\gradlew.bat :shared:testAndroidHostTest :androidApp:testDebugUnitTest`.
+
+| Step | What the implementation does |
+| --- | --- |
+| Open an identity | `openPhoneHeldIdentity` requires explicit opt-in. Android generates a fresh Ed25519 seed in process memory. Callers can read the public key, sign a chat advert and exchange a DM with an independently authenticated peer public key. Revocation prevents further crypto operations and best-effort clears the owned seed. A process restart loses this identity. |
+| Build a direct message | The first supported format is a v0 direct packet with zero hops and attempt zero. The Android provider validates the peer's full Ed25519 point and derives the standard X25519 secret. On receive the decoder checks the short MeshCore MAC before releasing text. The one-byte address hashes only help select the packet. |
+| Cross the companion boundary | `PhoneHeldRadioFrames.prepareSend` takes a typed signed advert or encrypted DM. It emits `[65, priority, ...packet]` and checks the supplied write budget against the fork's 172-byte cap. `readReceived` bounds a `0x88` notification and reuses the existing signal metadata parser. Its packet bytes still require protocol validation. These functions have no radio, CLI, key import or ordinary DM sender. |
+| Check interoperability | Host tests exercise a fixed signed advert, a signed chat payload from the pinned meshcore-go suite, independent agreement and DM vectors, and an in-memory command-to-notification round trip. They also exercise bad signatures or MACs, malformed inputs, revoked sessions and frame limits. |
+
+The fixed DM vectors use two synthetic Ed25519 seeds and public fixtures. OpenSSL produced the reference packets. A separate laptop check using libsodium 1.0.18 for key conversion/agreement and Python cryptography 46.0.5 for AES reproduced both directions byte for byte. The same check read the official test keypair directly from the pinned firmware's `src/Identity.cpp` and reproduced the agreement fixture.
+
+For a zero-hop DM, 155 UTF-8 text bytes plus the five-byte timestamp/flags prefix fill ten AES blocks. The encoded RF packet is 166 bytes, the TX command 168 bytes and the raw RX notification 169 bytes. A 156th text byte adds an entire cipher block. A smaller negotiated BLE budget can reject even a supported packet. Public adverts expose their signed name and public key by design.
+
+### Audit findings for live integration
+
+The existing `MeshIdentity` and repeater provisioning flows can expose an expanded private key. The experiment owns a separate seed and uses the existing Ed25519 provider and advert codec. It bypasses the compatibility tiers of the persistent identity vault by keeping its experimental seed in memory only. The production engine still uses `Frames.sendTextMessage` and command 2 for companion-owned DMs. Its raw RX handler associates routes with the radio's own identity.
+
+`BleTransport` requests MTU 247 and writes one complete companion frame per GATT operation. The usable write budget depends on the negotiated MTU. Its receive flow can drop notifications under backpressure. `MeshCoreEngine.sendRaw` performs a real write and waits for a command response. Before attaching this experiment to that engine, establish command support without transmitting, bind operations to the current radio and vault session, and measure the connected RAK4631 TX/RX limits. Firmware acceptance, recipient authentication and message delivery are separate events.
+
+The tests do not exercise a RAK, repeaters, ACK/retry handling, replay detection, offline delivery or durable phone key storage. The standard two-byte MAC covers the ciphertext. Both endpoints have the same secret, and the outer address bytes can be swapped. Successful decoding therefore establishes neither sender direction nor freshness. The feasibility analysis below records the original research at `1beb446`.
 
 ## Decision
 

@@ -4,6 +4,9 @@ import io.github.thatsfguy.meshcore.crypto.CryptoProvider
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.bouncycastle.math.ec.rfc7748.X25519
+import org.bouncycastle.math.ec.rfc8032.Ed25519
+import java.math.BigInteger
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -16,8 +19,8 @@ import javax.crypto.spec.SecretKeySpec
  * AES-ECB; Bouncy Castle for Ed25519 (same split as the sibling
  * reticulum-mobile-app's AndroidCryptoProvider).
  *
- * AES-ECB (no padding) exists solely because the MeshCore channel
- * protocol mandates it — see ChannelCrypto's warning.
+ * AES-ECB (no padding) exists solely because the MeshCore wire protocol
+ * mandates it. It is not suitable for new storage or messaging formats.
  */
 class AndroidCryptoProvider : CryptoProvider {
 
@@ -49,6 +52,56 @@ class AndroidCryptoProvider : CryptoProvider {
         val cipher = Cipher.getInstance("AES/ECB/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key16, "AES"))
         return cipher.doFinal(plaintext)
+    }
+
+    override val supportsMeshCoreKeyAgreement: Boolean get() = true
+
+    override fun meshCoreSharedSecret(seed: ByteArray, peerPublicKey: ByteArray): ByteArray? {
+        if (seed.size != 32 || peerPublicKey.size != 32) return null
+        // Snapshot public input so validation and conversion see the same key.
+        val peer = peerPublicKey.copyOf()
+        val scalar = ByteArray(32)
+        val shared = ByteArray(32)
+        var expanded: ByteArray? = null
+        var accepted = false
+        try {
+            // BC checks canonical encoding, curve membership, non-identity
+            // and prime subgroup membership. Conversion alone is insufficient.
+            if (!Ed25519.validatePublicKeyFull(peer, 0)) return null
+
+            // Public field arithmetic only: u = (1 + y) / (1 - y) mod p.
+            // The sign bit encodes x and is not part of y.
+            peer[31] = (peer[31].toInt() and 0x7f).toByte()
+            val y = BigInteger(1, peer.reversedArray())
+            val denominator = BigInteger.ONE.subtract(y).mod(CURVE25519_P)
+            if (denominator == BigInteger.ZERO) return null
+            val u = BigInteger.ONE.add(y).multiply(denominator.modInverse(CURVE25519_P))
+                .mod(CURVE25519_P)
+            val publicU = ByteArray(32)
+            val bigEndianU = u.toByteArray()
+            for (i in publicU.indices) {
+                val source = bigEndianU.lastIndex - i
+                if (source >= 0) publicU[i] = bigEndianU[source]
+            }
+
+            val digest = sha512(seed)
+            expanded = digest
+            digest.copyInto(scalar, endIndex = 32)
+            X25519.clampPrivateKey(scalar)
+            if (!X25519.calculateAgreement(scalar, 0, publicU, 0, shared, 0)) return null
+            // calculateAgreement already rejects zero; keep this explicit at
+            // the protocol boundary if the provider implementation changes.
+            if (shared.all { it == 0.toByte() }) return null
+            accepted = true
+            return shared
+        } catch (_: Exception) {
+            return null
+        } finally {
+            expanded?.fill(0)
+            scalar.fill(0)
+            if (!accepted) shared.fill(0)
+            // JVM/provider-internal copies cannot be reliably erased here.
+        }
     }
 
     override fun generateEd25519Seed(): ByteArray =
@@ -122,6 +175,7 @@ class AndroidCryptoProvider : CryptoProvider {
     }
 
     private companion object {
+        val CURVE25519_P: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
         const val GCM_NONCE_LEN = 12
         const val GCM_TAG_BITS = 128
     }
