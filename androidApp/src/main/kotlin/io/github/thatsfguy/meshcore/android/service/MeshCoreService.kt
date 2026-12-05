@@ -120,6 +120,43 @@ class MeshCoreService : Service() {
     private var currentMemory: ConnectionMemory? = null
     private var usbDeviceName: String? = null
 
+    private val phoneHeldResearch = PhoneHeldResearchController(context = {
+        PhoneHeldResearchContext(
+            storage = storageSession,
+            serviceReady = isReady && !_firmwareUpdateRunning.value,
+            connectionGeneration = supervisorGeneration,
+            transport = _activeTransport.value,
+            engineReady = ::engine.isInitialized && engine.state.value == EngineState.Ready,
+            firmwareVersion = if (::engine.isInitialized) engine.deviceInfo.value?.firmwareVersion else null,
+            boardName = if (::engine.isInitialized) engine.deviceInfo.value?.boardName else null,
+        )
+    })
+
+    /** Explicit, memory-only research opt-in for this vault and this BLE connection. */
+    fun enablePhoneHeldResearch(): PhoneHeldResearchSnapshot = synchronized(lifecycleLock) {
+        phoneHeldResearch.enable()
+    }
+
+    fun phoneHeldResearchSnapshot(): PhoneHeldResearchSnapshot = synchronized(lifecycleLock) {
+        phoneHeldResearch.snapshot()
+    }
+
+    fun revokePhoneHeldResearch() = synchronized(lifecycleLock) { phoneHeldResearch.revoke() }
+
+    /** Local packet construction and size check only; no companion command is sent. */
+    fun dryRunPhoneHeldAdvert(name: String, timestamp: Long): PhoneHeldDryRunResult = synchronized(lifecycleLock) {
+        phoneHeldResearch.dryRunAdvert(name, timestamp)
+    }
+
+    /** Authenticate the complete peer key out of band before calling. This never sends a frame. */
+    fun dryRunPhoneHeldDirectMessage(
+        authenticatedPeerPublicKey: ByteArray,
+        text: String,
+        timestamp: Long,
+    ): PhoneHeldDryRunResult = synchronized(lifecycleLock) {
+        phoneHeldResearch.dryRunDirectMessage(authenticatedPeerPublicKey, text, timestamp)
+    }
+
     /** Detach on USB unplug — a bulk read can't tell idle from unplug. */
     private val usbDetachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -174,14 +211,7 @@ class MeshCoreService : Service() {
             if (destroyed) return@launch
             val session = opened.value
             session.whileActive {
-                storageSession = session
-                scope = session.consumerScope()
-                sessionRegistration = session.onRevoke {
-                    stopRuntime()
-                    if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
-                    foregroundStarted = false
-                    stopSelf()
-                }
+                bindStorageSession(session)
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     try {
                         awaitCancellation()
@@ -210,6 +240,17 @@ class MeshCoreService : Service() {
                 diagnostics.log("Service", "Auto-reconnecting to remembered ${memory.kind}")
                 connect(memory)
             }
+        }
+    }
+
+    private fun bindStorageSession(session: StorageSession<MeshCoreDatabase>) {
+        storageSession = session
+        scope = session.consumerScope()
+        sessionRegistration = session.onRevoke {
+            stopRuntime()
+            if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+            stopSelf()
         }
     }
 
@@ -376,6 +417,7 @@ class MeshCoreService : Service() {
 
     private fun stopRuntime(clearMessagePreviews: Boolean = true) {
         synchronized(lifecycleLock) {
+            phoneHeldResearch.revoke(PhoneHeldAvailability.VAULT_UNAVAILABLE)
             _readyService.value = null
             supervisorGeneration++
             supervisor?.stop()
@@ -444,6 +486,7 @@ class MeshCoreService : Service() {
     }
 
     fun disconnect() = synchronized(lifecycleLock) {
+        phoneHeldResearch.revoke()
         if (!isReady) return@synchronized
         supervisorGeneration++
         supervisor?.stop()
@@ -493,6 +536,7 @@ class MeshCoreService : Service() {
         factory: (ReconnectAttempt) -> Transport,
     ) = synchronized(lifecycleLock) {
         if (!isReady) return@synchronized
+        phoneHeldResearch.revoke(PhoneHeldAvailability.CONNECTION_CHANGED)
         val generation = ++supervisorGeneration
         supervisor?.stop()
         engine.detach()
@@ -506,6 +550,7 @@ class MeshCoreService : Service() {
                     if (!isReady || generation != supervisorGeneration) {
                         throw CancellationException("Radio connection replaced")
                     }
+                    phoneHeldResearch.revoke(PhoneHeldAvailability.CONNECTION_CHANGED)
                     _activeTransport.value = raw
                     engine.attach(forEngine)
                 }
@@ -579,6 +624,7 @@ class MeshCoreService : Service() {
         val (generation, memory, transport) = synchronized(lifecycleLock) {
             if (!isReady) throw CancellationException("The radio service is not ready")
             check(!_firmwareUpdateRunning.value) { "A firmware update is already running" }
+            phoneHeldResearch.revoke(PhoneHeldAvailability.CONNECTION_CHANGED)
             val generation = ++supervisorGeneration
             supervisor?.stop()
             supervisor = null

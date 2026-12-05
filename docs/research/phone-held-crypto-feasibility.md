@@ -2,20 +2,49 @@
 
 Research date: 2026-12-04.
 
-**Branch status.** An Android host-test foundation now implements fresh phone-held identities, signed zero-hop advertisements and encrypted zero-hop direct messages. The app still uses its existing companion messaging flow. The experiment has no UI switch or live transport binding.
+**Branch status.** The Android foundation implements fresh phone-held identities, signed zero-hop advertisements and encrypted zero-hop direct messages. A default-off service adapter now binds a temporary identity to one unlocked storage session and one current BLE connection and supports local dry runs. The app still uses its existing companion messaging flow. There is no UI switch or phone-held transmission path.
 
 ## Running the foundation locally
 
-From this branch on Windows, run the focused tests with `.\gradlew.bat :shared:testAndroidHostTest --tests "*PhoneHeld*"`. Run both host suites with `.\gradlew.bat :shared:testAndroidHostTest :androidApp:testDebugUnitTest`.
+From this branch on Windows, run the focused tests with `.\gradlew.bat :shared:testAndroidHostTest --tests "*PhoneHeld*" --tests "*PassiveBleConnection*" :androidApp:testDebugUnitTest --tests "*PhoneHeld*"`. Run both host suites with `.\gradlew.bat :shared:testAndroidHostTest :androidApp:testDebugUnitTest`.
 
 | Step | What the implementation does |
 | --- | --- |
 | Open an identity | `openPhoneHeldIdentity` requires explicit opt-in. Android generates a fresh Ed25519 seed in process memory. Callers can read the public key, sign a chat advert and exchange a DM with an independently authenticated peer public key. Revocation prevents further crypto operations and best-effort clears the owned seed. A process restart loses this identity. |
 | Build a direct message | The first supported format is a v0 direct packet with zero hops and attempt zero. The Android provider validates the peer's full Ed25519 point and derives the standard X25519 secret. On receive the decoder checks the short MeshCore MAC before releasing text. The session rejects recently seen inbound messages and reflections of its outbound messages. The one-byte address hashes only help select the packet. |
 | Cross the companion boundary | `PhoneHeldRadioFrames.prepareSend` takes a typed signed advert or encrypted DM. It emits `[65, priority, ...packet]` and checks the supplied write budget against the fork's 172-byte cap. `readReceived` bounds a `0x88` notification and reuses the existing signal metadata parser. Its packet bytes still require protocol validation. These functions have no radio, CLI, key import or ordinary DM sender. |
+| Bind the experimental session | `MeshCoreService.enablePhoneHeldResearch` is an explicit, memory-only opt-in. It requires an active storage session, ready service and engine, connected BLE transport, and a measured write budget of at least 24 bytes (the smallest supported DM command). The service owns the private session; callers receive copied public identity bytes and local status metadata. Repeated enable calls on the same binding reuse that session. |
+| Prepare a local dry run | `dryRunPhoneHeldAdvert` and `dryRunPhoneHeldDirectMessage` construct a typed standard packet and command frame in memory, enforce the actual BLE budget and 172-byte companion limit, then return metadata only. They neither return the frame nor call a transport sender. The caller must independently authenticate the complete peer key before a DM dry run; this adapter adds no peer-discovery trust or QR verification UI. |
 | Check interoperability | Host tests exercise a fixed signed advert, a signed chat payload from the pinned meshcore-go suite, independent agreement and DM vectors, and an in-memory command-to-notification round trip. They also exercise bad signatures or MACs, malformed inputs, revoked sessions, frame limits, address-swapped reflections and bounded replay rejection. |
 
 The fixed DM vectors use two synthetic Ed25519 seeds and public fixtures. OpenSSL produced the reference packets. A separate laptop check using libsodium 1.0.18 for key conversion/agreement and Python cryptography 46.0.5 for AES reproduced both directions byte for byte. The same check read the official test keypair directly from the pinned firmware's `src/Identity.cpp` and reproduced the agreement fixture.
+
+### Service lifetime and passive capability checks
+
+The service binds its experimental identity to the exact storage-session object/generation,
+supervisor generation, transport instance and BLE connection lease. Every service API checks
+that binding and current readiness again. Explicit revocation, vault-session revocation,
+disconnect, radio replacement, reconnect, firmware handover and service shutdown revoke the
+identity. BLE disconnect/error and ATT MTU changes end the lease and synchronously notify its
+owner; a fresh connection requires fresh opt-in. The identity and toggle are never persisted.
+
+`phoneHeldResearchSnapshot` is a moment-in-time local status, not permission to send later.
+The public key is defensively copied. Dry-run results contain only frame size and status
+metadata; exception messages, plaintext and packet bytes are not logged or returned. A dry-run
+DM is locally built ciphertext and therefore enters the existing bounded outbound history.
+TCP, USB, unknown transports and BLE links without a measured capacity are unavailable.
+
+There is no passive companion query that establishes support for command `65`, and reported
+firmware version strings are not an authenticated capability declaration. Every result retains
+`UNVERIFIED` raw-command support, including `LOCAL_FRAME_FITS`. That successful local result
+means only that the current vault/radio binding is usable and the standard command frame fits
+the measured link budget; it proves neither firmware acceptance nor message delivery. The
+adapter has no sending API. Hardware capability and interoperability remain future test gates.
+
+These APIs are developer-facing groundwork. No settings control, automatic screen/background
+lock, persistent phone-key vault, or receive-loop integration is added. Existing explicit
+storage-session revocation is honored; this work does not claim that Android screen locking
+automatically revokes storage or the phone identity.
 
 For a zero-hop DM, 155 UTF-8 text bytes plus the five-byte timestamp/flags prefix fill ten AES blocks. The encoded RF packet is 166 bytes, the TX command 168 bytes and the raw RX notification 169 bytes. A 156th text byte adds an entire cipher block. A smaller negotiated BLE budget can reject even a supported packet. Public adverts expose their signed name and public key by design.
 
@@ -23,7 +52,7 @@ For a zero-hop DM, 155 UTF-8 text bytes plus the five-byte timestamp/flags prefi
 
 The existing `MeshIdentity` and repeater provisioning flows can expose an expanded private key. The experiment owns a separate seed and uses the existing Ed25519 provider and advert codec. It bypasses the compatibility tiers of the persistent identity vault by keeping its experimental seed in memory only. The production engine still uses `Frames.sendTextMessage` and command 2 for companion-owned DMs. Its raw RX handler associates routes with the radio's own identity.
 
-`BleTransport` requests MTU 247 and writes one complete companion frame per GATT operation. The usable write budget depends on the negotiated MTU. Its receive flow can drop notifications under backpressure. `MeshCoreEngine.sendRaw` performs a real write and waits for a command response. Before attaching this experiment to that engine, establish command support without transmitting, bind operations to the current radio and vault session, and measure the connected RAK4631 TX/RX limits. Firmware acceptance, recipient authentication and message delivery are separate events.
+`BleTransport` requests MTU 247 and writes one complete companion frame per GATT operation. Its passive connection lease exposes the actual negotiated ATT write budget (`max(MTU - 3, 20)`) and ends when the link or measured capacity changes. Its receive flow can drop notifications under backpressure. `MeshCoreEngine.sendRaw` performs a real write and waits for a command response; the research adapter never invokes it. Before adding any sending path, establish firmware support and measure connected RAK4631 TX/RX limits with owned test hardware. Firmware acceptance, recipient authentication and message delivery are separate events.
 
 The tests do not exercise a RAK, repeaters, ACK/retry handling, offline delivery or durable phone key storage. Each identity session now remembers up to 128 distinct SHA-256 fingerprints of the authenticated full peer public key followed by the two-byte MAC and ciphertext. The fingerprint excludes the swappable outer address bytes. Successfully built outbound messages and fully authenticated, successfully parsed inbound messages enter one FIFO cache under the session's existing lock. A duplicate is rejected before plaintext is released, duplicate builds do not refresh FIFO order, and malformed packets cannot add entries or evict history. Revocation clears the cache. No wire bytes change.
 

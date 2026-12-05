@@ -73,7 +73,7 @@ class BleTransport(
     private val scope: CoroutineScope,
     private val autoConnect: Boolean = false,
     private val log: (String) -> Unit = {},
-) : Transport, BootloaderCapableTransport {
+) : PassiveBleTransport, BootloaderCapableTransport {
 
     private val _state = MutableStateFlow(TransportState.Disconnected)
     override val state: StateFlow<TransportState> = _state
@@ -84,7 +84,26 @@ class BleTransport(
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
-    private var negotiatedMtu: Int = 23 // ATT minimum
+    @Volatile private var negotiatedMtu: Int = 23 // ATT minimum
+    private val connectionLeaseLock = Any()
+    private var connectionLease: PassiveBleConnection? = null
+    private var connectionAttempt: Any? = null
+
+    override val passiveBleConnection: PassiveBleConnection?
+        get() = synchronized(connectionLeaseLock) {
+            connectionLease?.takeIf { _state.value == TransportState.Connected && it.active }
+        }
+
+    private fun publishState(next: TransportState) {
+        val previous = synchronized(connectionLeaseLock) {
+            if (next == TransportState.Disconnected || next == TransportState.Error) connectionAttempt = null
+            val previous = if (next != TransportState.Connected) connectionLease else null
+            if (next != TransportState.Connected) connectionLease = null
+            _state.value = next
+            previous
+        }
+        previous?.end()
+    }
 
     private val writeLock = Mutex()
 
@@ -100,12 +119,12 @@ class BleTransport(
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    _state.value = TransportState.Connecting
+                    publishState(TransportState.Connecting)
                     g.discoverServices()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     log("Disconnected (status=$status)")
-                    _state.value = TransportState.Disconnected
+                    publishState(TransportState.Disconnected)
                     // The radio disconnects as a direct result of the
                     // firmware-update jump. That is the acknowledgement,
                     // not a failure — so this slot succeeds before the
@@ -133,7 +152,21 @@ class BleTransport(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) negotiatedMtu = mtu
+            val previous = synchronized(connectionLeaseLock) {
+                // Teardown ends the attempt before notifying consumers. A delayed callback
+                // from that attempt (or another GATT client) cannot restore its capacity.
+                if (connectionAttempt == null || gatt !== g ||
+                    (_state.value != TransportState.Connecting && _state.value != TransportState.Connected)
+                ) return
+                if (status == BluetoothGatt.GATT_SUCCESS && mtu in 23..517) {
+                    negotiatedMtu = mtu
+                    // Capacity snapshots cannot survive a renegotiation.
+                    if (_state.value == TransportState.Connected) {
+                        connectionLease.also { connectionLease = PassiveBleConnection(mtu) }
+                    } else null
+                } else null
+            }
+            previous?.end()
             // A refused MTU is not fatal — carry on at the negotiated
             // (or default) size.
             pending.succeed(PendingGattOps.Slot.Mtu, negotiatedMtu)
@@ -258,7 +291,10 @@ class BleTransport(
 
     override suspend fun connect() {
         if (_state.value == TransportState.Connected) return
-        _state.value = TransportState.Connecting
+        publishState(TransportState.Connecting)
+        negotiatedMtu = 23
+        val attempt = Any()
+        synchronized(connectionLeaseLock) { connectionAttempt = attempt }
         val budget = if (autoConnect) BACKGROUND_CONNECT_TIMEOUT_MS else DIRECT_CONNECT_TIMEOUT_MS
         log(
             if (autoConnect) "Arming a background connect to ${device.address}"
@@ -292,10 +328,16 @@ class BleTransport(
             withTimeoutOrNull(SUBSCRIBE_TIMEOUT_MS) { enableNotifications(); true }
                 ?: throw IllegalStateException("The radio did not accept the subscription.")
             log("Connected (MTU $negotiatedMtu)")
-            _state.value = TransportState.Connected
+            synchronized(connectionLeaseLock) {
+                check(connectionAttempt === attempt && _state.value == TransportState.Connecting) {
+                    "BLE connection ended before ready"
+                }
+                connectionLease = PassiveBleConnection(negotiatedMtu)
+                _state.value = TransportState.Connected
+            }
             watchAdapter()
         } catch (t: Throwable) {
-            _state.value = TransportState.Error
+            publishState(TransportState.Error)
             disconnectInternal()
             throw t
         }
@@ -307,7 +349,7 @@ class BleTransport(
         // status-133 that gets misread as "the radio is gone".
         val g = device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE)
             ?: throw IllegalStateException("Bluetooth is unavailable.")
-        gatt = g
+        synchronized(connectionLeaseLock) { gatt = g }
         // The connect callback chains into service discovery; suspend on
         // the services callback rather than the raw connection.
         pending.await<Unit>(PendingGattOps.Slot.Services) {}
@@ -499,6 +541,9 @@ class BleTransport(
      * nothing is left waiting on callbacks from a client we just closed.
      */
     private fun disconnectInternal() {
+        // Mark unavailable and detach the attempt/lease atomically before end listeners
+        // can re-enter through an MTU callback or attempt a new research opt-in.
+        publishState(TransportState.Disconnected)
         unwatchAdapter()
         pending.failAll(IllegalStateException("BLE link torn down"))
         try { gatt?.disconnect() } catch (_: Throwable) {}
@@ -506,7 +551,6 @@ class BleTransport(
         gatt = null
         writeChar = null
         notifyChar = null
-        _state.value = TransportState.Disconnected
     }
 
     override suspend fun send(frame: ByteArray) {
