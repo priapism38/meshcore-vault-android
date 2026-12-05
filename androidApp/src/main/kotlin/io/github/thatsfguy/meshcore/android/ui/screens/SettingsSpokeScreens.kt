@@ -172,9 +172,9 @@ private fun RadioNotificationsSection(vm: MeshCoreViewModel) {
         LaunchedEffect(session) { vm.queryRadioNotifications(session) }
         val settings by session.settings.collectAsState()
         val saving by session.isSaving.collectAsState()
-        if (settings.led == null && settings.buzzer == null) return@key
-
-        SettingsGroupHeader("Radio notifications")
+        if (settings.led != null || settings.buzzer != null) {
+            SettingsGroupHeader("Radio notifications")
+        }
         settings.led?.let { enabled ->
             SettingRow("Notification LED", enabled, enabled = !saving) {
                 vm.setRadioNotification(session, RadioNotification.Led, it)
