@@ -49,6 +49,7 @@ import io.github.thatsfguy.meshcore.engine.EngineState
 import io.github.thatsfguy.meshcore.firmware.deviceIdentityLine
 import io.github.thatsfguy.meshcore.protocol.Codes
 import io.github.thatsfguy.meshcore.protocol.PathHashMode
+import io.github.thatsfguy.meshcore.protocol.RadioNotification
 import io.github.thatsfguy.meshcore.protocol.RadioUnits
 import io.github.thatsfguy.meshcore.protocol.Regions
 import io.github.thatsfguy.meshcore.util.isPlausiblePosition
@@ -678,6 +679,7 @@ internal fun CustomVarsSection(vm: MeshCoreViewModel) {
     Spacer(Modifier.height(4.dp))
     var key by remember { mutableStateOf("") }
     var value by remember { mutableStateOf("") }
+    val isNotification = RadioNotification.entries.any { it.variable == key.trim() }
     Row(verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
             value = key, onValueChange = { key = it },
@@ -693,9 +695,10 @@ internal fun CustomVarsSection(vm: MeshCoreViewModel) {
                 vm.setCustomVar(key.trim(), value.trim())
                 key = ""; value = ""
             },
-            enabled = key.isNotBlank(),
+            enabled = key.isNotBlank() && !isNotification,
         ) { Text("Set") }
     }
+    if (isNotification) HintText("Use Radio notifications to change this setting.")
 }
 
 @Composable

@@ -144,7 +144,10 @@ sealed class DeviceEvent {
         override val isPush get() = false
     }
 
-    data class CustomVars(val vars: Map<String, String>) : DeviceEvent() {
+    data class CustomVars(
+        val vars: Map<String, String>,
+        val radioNotifications: RadioNotificationSettings,
+    ) : DeviceEvent() {
         override val isPush get() = false
     }
 

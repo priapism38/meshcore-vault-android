@@ -96,7 +96,11 @@ object ResponseParser {
         Codes.RESP_CODE_CUSTOM_VARS -> {
             val r = BufferReader(frame)
             r.skipBytes(1)
-            DeviceEvent.CustomVars(parseKeyValueString(r.readCString()))
+            val wire = r.readCString()
+            val terminator = frame.indexOf(0)
+            val hasTrailingData = terminator >= 0 && (terminator + 1 until frame.size).any { frame[it] != 0.toByte() }
+            val notifications = if (hasTrailingData) RadioNotificationSettings() else RadioNotificationSettings.parse(wire)
+            DeviceEvent.CustomVars(parseKeyValueString(wire), notifications)
         }
 
         Codes.RESP_CODE_STATS -> {

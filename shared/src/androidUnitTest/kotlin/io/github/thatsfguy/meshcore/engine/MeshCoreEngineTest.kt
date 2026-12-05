@@ -13,6 +13,8 @@ import io.github.thatsfguy.meshcore.protocol.Codes
 import io.github.thatsfguy.meshcore.protocol.HeardRepeats
 import io.github.thatsfguy.meshcore.protocol.ShareUri
 import io.github.thatsfguy.meshcore.protocol.MeshIdentity
+import io.github.thatsfguy.meshcore.protocol.RadioNotification
+import io.github.thatsfguy.meshcore.protocol.RadioNotificationSettings
 import io.github.thatsfguy.meshcore.protocol.RoutingMode
 import io.github.thatsfguy.meshcore.util.toHex
 import io.github.thatsfguy.meshcore.transport.IncomingFrame
@@ -30,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlin.test.Test
@@ -296,6 +299,221 @@ class MeshCoreEngineTest {
         withTimeout(10_000) {
             meshEvents.first { it is MeshEvent.ContactsSynced }
         }
+    }
+
+    private fun customVarsFrame(wire: String): ByteArray =
+        byteArrayOf(Codes.RESP_CODE_CUSTOM_VARS.toByte()) + wire.encodeToByteArray()
+
+    @Test
+    fun handshakeDrainsAFullMixedOfflineQueueAndLetsAnotherCommandRun() = runTest {
+        val radio = FakeRadio()
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        val base = standardResponder(radio)
+        val datagram = byteArrayOf(Codes.RESP_CODE_CHANNEL_DATA_RECV.toByte(), 0, 0, 0, 0, 0, 1, 0, 1, 7)
+        val channelMessage = BufferWriter().apply {
+            writeByte(Codes.RESP_CODE_CHANNEL_MSG_RECV)
+            writeByte(0)
+            writeByte(0)
+            writeByte(Codes.TXT_TYPE_PLAIN)
+            writeUInt32LE(now)
+            writeString("peer: queued")
+            writeByte(0)
+        }.toBytes()
+        var reads = 0
+        var time: Long? = null
+        radio.responder = { frame ->
+            when (frame[0].toInt()) {
+                Codes.CMD_GET_AUTO_ADD_CONFIG -> listOf(byteArrayOf(Codes.RESP_CODE_AUTO_ADD_CONFIG.toByte(), 0))
+                Codes.CMD_SYNC_NEXT_MESSAGE -> {
+                    if (++reads == 1) launch { time = engine.deviceTime() }
+                    listOf(when {
+                        reads > 256 -> byteArrayOf(Codes.RESP_CODE_NO_MORE_MESSAGES.toByte())
+                        reads % 3 == 0 -> cliReplyFrame("queued ${reads}")
+                        reads % 3 == 1 -> datagram
+                        else -> channelMessage
+                    })
+                }
+                else -> base(frame)
+            }
+        }
+        engine.attach(radio)
+        radio.connect()
+        runCurrent()
+
+        val kinds = radio.sentFrames.map { it[0].toInt() }
+        assertEquals(257, reads)
+        assertEquals(now, time)
+        assertTrue(kinds.lastIndexOf(Codes.CMD_GET_DEVICE_TIME) in
+            (kinds.indexOf(Codes.CMD_SYNC_NEXT_MESSAGE) + 1) until kinds.lastIndexOf(Codes.CMD_SYNC_NEXT_MESSAGE))
+    }
+
+    @Test
+    fun messageWaitingDuringADrainCoalescesIntoOneFollowUpRead() = runTest {
+        val radio = FakeRadio()
+        val base = standardResponder(radio)
+        val waiting = byteArrayOf(Codes.PUSH_CODE_MSG_WAITING.toByte())
+        val empty = byteArrayOf(Codes.RESP_CODE_NO_MORE_MESSAGES.toByte())
+        var reads = 0
+        radio.responder = { frame ->
+            when (frame[0].toInt()) {
+                Codes.CMD_GET_AUTO_ADD_CONFIG -> listOf(byteArrayOf(Codes.RESP_CODE_AUTO_ADD_CONFIG.toByte(), 0))
+                Codes.CMD_SYNC_NEXT_MESSAGE -> if (++reads == 1) listOf(waiting, waiting, empty) else listOf(empty)
+                else -> base(frame)
+            }
+        }
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(radio)
+        radio.connect()
+        runCurrent()
+
+        assertEquals(2, reads)
+    }
+
+    @Test
+    fun notificationWritesUseOneLocalKeyAndConfirmWithReadback() = runTest {
+        val radio = FakeRadio()
+        var led = "0"
+        val base = standardResponder(radio)
+        radio.responder = { frame ->
+            when (frame[0].toInt()) {
+                Codes.CMD_GET_CUSTOM_VAR -> listOf(customVarsFrame("gps:1,notify_led:$led,notify_buzzer:0"))
+                Codes.CMD_SET_CUSTOM_VAR -> {
+                    led = frame.copyOfRange(1, frame.size - 1).decodeToString().substringAfter(':')
+                    listOf(byteArrayOf(Codes.RESP_CODE_OK.toByte()))
+                }
+                Codes.CMD_GET_AUTO_ADD_CONFIG -> listOf(byteArrayOf(Codes.RESP_CODE_AUTO_ADD_CONFIG.toByte(), 0))
+                else -> base(frame)
+            }
+        }
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(radio)
+        radio.connect()
+        runCurrent()
+        val session = assertNotNull(engine.currentRadioNotificationSession)
+        assertEquals(RadioNotificationSettings(led = false, buzzer = false), session.settings.value)
+        radio.sentFrames.clear()
+
+        assertTrue(engine.setRadioNotification(session, RadioNotification.Led, true))
+        assertEquals(listOf(Codes.CMD_SET_CUSTOM_VAR, Codes.CMD_GET_CUSTOM_VAR), radio.sentFrames.map { it[0].toInt() })
+        assertContentEquals(
+            byteArrayOf(41) + "notify_led:1".encodeToByteArray() + byteArrayOf(0),
+            radio.sentFrames.first(),
+        )
+        assertEquals(mapOf("gps" to "1", "notify_led" to "1", "notify_buzzer" to "0"), engine.customVars.value)
+        assertEquals(RadioNotificationSettings(led = true, buzzer = false), session.settings.value)
+    }
+
+    @Test
+    fun notificationAckAloneDoesNotChangeWhatTheSwitchShows() = runTest {
+        val radio = FakeRadio()
+        val base = standardResponder(radio)
+        var readable = true
+        radio.responder = { frame ->
+            when (frame[0].toInt()) {
+                Codes.CMD_GET_CUSTOM_VAR -> if (readable) {
+                    listOf(customVarsFrame("notify_buzzer:1"))
+                } else {
+                    emptyList()
+                }
+                else -> base(frame)
+            }
+        }
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(radio)
+        radio.connect()
+        runCurrent()
+        val session = assertNotNull(engine.currentRadioNotificationSession)
+        assertFalse(engine.setRadioNotification(session, RadioNotification.Led, true))
+        assertTrue(radio.framesOf(Codes.CMD_SET_CUSTOM_VAR).isEmpty())
+        assertFalse(engine.setRadioNotification(session, RadioNotification.Buzzer, false))
+        assertEquals(RadioNotificationSettings(buzzer = true), session.settings.value)
+        assertContentEquals(
+            byteArrayOf(41) + "notify_buzzer:0".encodeToByteArray() + byteArrayOf(0),
+            radio.framesOf(Codes.CMD_SET_CUSTOM_VAR).single(),
+        )
+
+        readable = false
+        assertFalse(engine.setRadioNotification(session, RadioNotification.Buzzer, false))
+        assertEquals(RadioNotificationSettings(), session.settings.value)
+    }
+
+    @Test
+    fun currentConnectionAloneCanWriteItsReportedHardwareSettings() = runTest {
+        val firstRadio = FakeRadio()
+        val firstBase = standardResponder(firstRadio)
+        firstRadio.responder = { frame ->
+            if (frame[0].toInt() == Codes.CMD_GET_CUSTOM_VAR) listOf(customVarsFrame("notify_led:0"))
+            else firstBase(frame)
+        }
+        val secondRadio = FakeRadio()
+        val secondBase = standardResponder(secondRadio)
+        secondRadio.responder = { frame ->
+            if (frame[0].toInt() == Codes.CMD_GET_CUSTOM_VAR) listOf(customVarsFrame("notify_buzzer:1"))
+            else secondBase(frame)
+        }
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(firstRadio)
+        firstRadio.connect()
+        runCurrent()
+        val firstSession = assertNotNull(engine.currentRadioNotificationSession)
+
+        firstRadio.disconnect()
+        runCurrent()
+        assertNull(engine.currentRadioNotificationSession)
+        assertFalse(engine.setRadioNotification(firstSession, RadioNotification.Led, true))
+
+        firstRadio.connect()
+        runCurrent()
+        val reconnected = assertNotNull(engine.currentRadioNotificationSession)
+        assertFalse(reconnected === firstSession)
+        assertFalse(engine.setRadioNotification(firstSession, RadioNotification.Led, true))
+        assertEquals(RadioNotificationSettings(led = false), reconnected.settings.value)
+
+        engine.attach(secondRadio)
+        secondRadio.connect()
+        runCurrent()
+        val secondSession = assertNotNull(engine.currentRadioNotificationSession)
+        assertFalse(engine.setRadioNotification(reconnected, RadioNotification.Led, true))
+        assertFalse(engine.setRadioNotification(secondSession, RadioNotification.Led, true))
+        assertEquals(RadioNotificationSettings(buzzer = true), secondSession.settings.value)
+        assertTrue(firstRadio.framesOf(Codes.CMD_SET_CUSTOM_VAR).isEmpty())
+        assertTrue(secondRadio.framesOf(Codes.CMD_SET_CUSTOM_VAR).isEmpty())
+    }
+
+    @Test
+    fun notificationReadbackNeverCrossesAnInFlightDeviceSwitch() = runTest {
+        val firstRadio = FakeRadio()
+        val firstBase = standardResponder(firstRadio)
+        firstRadio.responder = { frame ->
+            when (frame[0].toInt()) {
+                Codes.CMD_GET_AUTO_ADD_CONFIG -> listOf(byteArrayOf(Codes.RESP_CODE_AUTO_ADD_CONFIG.toByte(), 0))
+                Codes.CMD_GET_CUSTOM_VAR -> listOf(customVarsFrame("notify_led:0"))
+                Codes.CMD_SET_CUSTOM_VAR -> emptyList()
+                else -> firstBase(frame)
+            }
+        }
+        val secondRadio = FakeRadio()
+        secondRadio.responder = standardResponder(secondRadio)
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
+        engine.attach(firstRadio)
+        firstRadio.connect()
+        runCurrent()
+        val firstSession = assertNotNull(engine.currentRadioNotificationSession)
+        val write = async { engine.setRadioNotification(firstSession, RadioNotification.Led, true) }
+        runCurrent()
+        assertEquals(1, firstRadio.countOf(Codes.CMD_SET_CUSTOM_VAR))
+        assertTrue(firstSession.isSaving.value)
+
+        engine.attach(secondRadio)
+        secondRadio.connect()
+        assertFalse(write.await())
+        advanceTimeBy(6_001)
+        runCurrent()
+
+        assertEquals(1, firstRadio.countOf(Codes.CMD_GET_CUSTOM_VAR))
+        assertEquals(0, secondRadio.countOf(Codes.CMD_SET_CUSTOM_VAR))
+        assertEquals(1, secondRadio.countOf(Codes.CMD_GET_CUSTOM_VAR))
+        assertEquals(RadioNotificationSettings(), engine.currentRadioNotificationSession?.settings?.value)
     }
 
     @Test

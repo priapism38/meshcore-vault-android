@@ -36,6 +36,7 @@ import io.github.thatsfguy.meshcore.android.storage.Preferences
 import io.github.thatsfguy.meshcore.engine.EngineState
 import io.github.thatsfguy.meshcore.engine.MeshCoreEngine
 import io.github.thatsfguy.meshcore.engine.MeshEvent
+import io.github.thatsfguy.meshcore.engine.RadioNotificationSession
 import io.github.thatsfguy.meshcore.model.BatteryAndStorage
 import io.github.thatsfguy.meshcore.model.Channel
 import io.github.thatsfguy.meshcore.model.Contact
@@ -51,6 +52,7 @@ import io.github.thatsfguy.meshcore.protocol.ConfigBackup
 import io.github.thatsfguy.meshcore.protocol.NodeDiscovery
 import io.github.thatsfguy.meshcore.protocol.Quoting
 import io.github.thatsfguy.meshcore.protocol.Reactions
+import io.github.thatsfguy.meshcore.protocol.RadioNotification
 import io.github.thatsfguy.meshcore.firmware.writeExpectingAReboot
 import io.github.thatsfguy.meshcore.protocol.Regions
 import io.github.thatsfguy.meshcore.protocol.ScannedCode
@@ -80,6 +82,7 @@ import io.github.thatsfguy.meshcore.util.haversineMetres
 import io.github.thatsfguy.meshcore.util.isPlausiblePosition
 import io.github.thatsfguy.meshcore.protocol.IdentityKey
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 
 /** One row in the merged conversation list. */
 data class ConversationRow(
@@ -2491,6 +2494,10 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
         it?.engine?.customVars ?: flowOf(emptyMap())
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
+    val radioNotificationSession: StateFlow<RadioNotificationSession?> = _service.flatMapLatest {
+        it?.engine?.radioNotificationSession ?: flowOf(null)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     val radioDefaultScope: StateFlow<io.github.thatsfguy.meshcore.protocol.RadioDefaultScope> =
         _service.flatMapLatest {
             it?.engine?.radioDefaultScope
@@ -3472,6 +3479,33 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setCustomVar(key: String, value: String) =
         deviceAction("$key updated") { it.setCustomVar("$key:$value") }
+
+    fun setRadioNotification(session: RadioNotificationSession, notification: RadioNotification, enabled: Boolean) {
+        val svc = _service.value ?: return
+        viewModelScope.launch {
+            if (_service.value !== svc) return@launch
+            val confirmed = try {
+                svc.engine.setRadioNotification(session, notification, enabled)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                false
+            }
+            if (!confirmed && _service.value === svc && svc.engine.currentRadioNotificationSession === session) {
+                transientMessage.value = "Could not confirm the radio notification setting."
+            }
+        }
+    }
+
+    suspend fun queryRadioNotifications(session: RadioNotificationSession) {
+        try {
+            _service.value?.engine?.requestCustomVars(session)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            // The engine clears unverified settings on a failed query.
+        }
+    }
 
     fun syncDeviceClock() = deviceAction("Radio clock synced") { it.syncDeviceClock() }
 

@@ -11,8 +11,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -21,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import io.github.thatsfguy.meshcore.android.storage.ChannelEntity
 import io.github.thatsfguy.meshcore.android.ui.MeshCoreViewModel
 import io.github.thatsfguy.meshcore.engine.EngineState
+import io.github.thatsfguy.meshcore.protocol.RadioNotification
 import androidx.navigation.NavController
 
 /**
@@ -157,6 +160,31 @@ fun SettingsIdentityScreen(vm: MeshCoreViewModel, nav: NavController) {
 fun SettingsRadioScreen(vm: MeshCoreViewModel, nav: NavController) {
     SettingsSpoke("Radio", vm, nav) {
         QueryOnEntry(vm, query = { vm.querySelfInfo() }) { RadioSection(vm) }
+        RadioNotificationsSection(vm)
+    }
+}
+
+@Composable
+private fun RadioNotificationsSection(vm: MeshCoreViewModel) {
+    val currentSession by vm.radioNotificationSession.collectAsState()
+    val session = currentSession ?: return
+    key(session) {
+        LaunchedEffect(session) { vm.queryRadioNotifications(session) }
+        val settings by session.settings.collectAsState()
+        val saving by session.isSaving.collectAsState()
+        if (settings.led == null && settings.buzzer == null) return@key
+
+        SettingsGroupHeader("Radio notifications")
+        settings.led?.let { enabled ->
+            SettingRow("Notification LED", enabled, enabled = !saving) {
+                vm.setRadioNotification(session, RadioNotification.Led, it)
+            }
+        }
+        settings.buzzer?.let { enabled ->
+            SettingRow("Notification buzzer", enabled, enabled = !saving) {
+                vm.setRadioNotification(session, RadioNotification.Buzzer, it)
+            }
+        }
     }
 }
 

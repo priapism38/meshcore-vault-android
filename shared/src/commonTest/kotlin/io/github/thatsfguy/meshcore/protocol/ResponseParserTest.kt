@@ -312,6 +312,22 @@ class ResponseParserTest {
         w.writeByte(0)
         val e = assertIs<DeviceEvent.CustomVars>(ResponseParser.parse(w.toBytes()))
         assertEquals(mapOf("gps" to "1", "pin" to "1234"), e.vars)
+        assertEquals(RadioNotificationSettings(), e.radioNotifications)
+    }
+
+    @Test
+    fun notificationCapabilitiesRequireOneExactBooleanPerKey() {
+        fun notifications(wire: String): RadioNotificationSettings {
+            val frame = byteArrayOf(Codes.RESP_CODE_CUSTOM_VARS.toByte()) + wire.encodeToByteArray()
+            return assertIs<DeviceEvent.CustomVars>(ResponseParser.parse(frame)).radioNotifications
+        }
+
+        assertEquals(RadioNotificationSettings(led = false, buzzer = true), notifications("notify_led:0,notify_buzzer:1"))
+        assertEquals(RadioNotificationSettings(led = true), notifications("gps:0,notify_led:1"))
+        assertEquals(RadioNotificationSettings(buzzer = false), notifications("notify_led: 1,notify_buzzer:0"))
+        assertEquals(RadioNotificationSettings(), notifications("notify_led:1,notify_led:0,notify_buzzer:true"))
+        assertEquals(RadioNotificationSettings(led = true), notifications("notify_led:1\u0000"))
+        assertEquals(RadioNotificationSettings(), notifications("notify_led:1\u0000,notify_buzzer:0"))
     }
 
     @Test

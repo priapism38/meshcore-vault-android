@@ -28,6 +28,8 @@ import io.github.thatsfguy.meshcore.protocol.Neighbours
 import io.github.thatsfguy.meshcore.protocol.OwnerInfo
 import io.github.thatsfguy.meshcore.protocol.FloodScope
 import io.github.thatsfguy.meshcore.protocol.RadioDefaultScope
+import io.github.thatsfguy.meshcore.protocol.RadioNotification
+import io.github.thatsfguy.meshcore.protocol.RadioNotificationSettings
 import io.github.thatsfguy.meshcore.protocol.NodeDiscovery
 import io.github.thatsfguy.meshcore.protocol.PathCodec
 import io.github.thatsfguy.meshcore.protocol.PathDiscovery
@@ -48,6 +50,8 @@ import io.github.thatsfguy.meshcore.util.hexPadded
 import io.github.thatsfguy.meshcore.util.toHex
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel as CoroutineChannel
@@ -59,11 +63,16 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 /** Engine lifecycle, layered above the raw transport state. */
 enum class EngineState { Detached, Connecting, Handshaking, Ready }
@@ -302,6 +311,17 @@ class MeshCoreEngine(
     private val _customVars = MutableStateFlow<Map<String, String>>(emptyMap())
     val customVars: StateFlow<Map<String, String>> = _customVars.asStateFlow()
 
+    private class Attachment(val transport: Transport) {
+        val session = MutableStateFlow<RadioNotificationSession?>(null)
+    }
+
+    private val attachment = MutableStateFlow<Attachment?>(null)
+    val currentRadioNotificationSession: RadioNotificationSession?
+        get() = attachment.value?.session?.value
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val radioNotificationSession = attachment.flatMapLatest { it?.session ?: flowOf(null) }
+
     /** CMD_GET_AUTO_ADD_CONFIG flags (Codes.AUTO_ADD_*), null until read. */
     private val _autoAddFlags = MutableStateFlow<Int?>(null)
     val autoAddFlags: StateFlow<Int?> = _autoAddFlags.asStateFlow()
@@ -365,7 +385,7 @@ class MeshCoreEngine(
     private val _meshEvents = MutableSharedFlow<MeshEvent>(extraBufferCapacity = 128)
     val meshEvents: SharedFlow<MeshEvent> = _meshEvents.asSharedFlow()
 
-    private var transport: Transport? = null
+    private val transport: Transport? get() = attachment.value?.transport
     private var rxJob: Job? = null
     private var stateJob: Job? = null
     /** Over-the-air requests awaiting a node's reply — diagnostics only. */
@@ -425,12 +445,6 @@ class MeshCoreEngine(
     /** The periodic incremental contact re-read; see [CONTACT_REFRESH_MS]. */
     private var contactRefreshJob: Job? = null
 
-    // Serialized message-queue drain (MSG_WAITING → SYNC_NEXT_MESSAGE
-    // loop). Written from the RX collector and from the drain coroutine
-    // on a multi-threaded dispatcher, so it must be volatile.
-    @kotlin.concurrent.Volatile
-    private var drainingQueue = false
-
     /**
      * Last time (ms) we refreshed each contact after an advert/path
      * push. A hostile peer can replay adverts at line rate; without a
@@ -453,7 +467,8 @@ class MeshCoreEngine(
      */
     fun attach(t: Transport) {
         detach()
-        transport = t
+        val attached = Attachment(t)
+        attachment.value = attached
         _plaintextLink.value = t.isPlaintextLink
         _state.value = EngineState.Connecting
 
@@ -466,25 +481,29 @@ class MeshCoreEngine(
                 try {
                     logFrame("RX", incoming.frame)
                     val event = ResponseParser.parse(incoming.frame) ?: return@collect
+                    if (attachment.value !== attached) return@collect
+                    val session = attached.session.value
+                    session?.replies?.tryEmit(event)
                     if (!_events.tryEmit(event)) log("Diagnostics event dropped (buffer full)")
-                    handleEvent(event)
+                    handleEvent(event, session)
                 } catch (t: Throwable) {
                     log("RX frame handling failed: ${t::class.simpleName}: ${t.message}")
                 }
             }
         }
         stateJob = scope.launch {
-            t.state.collect { ts ->
+            t.state.collectLatest { ts ->
+                if (attachment.value !== attached) return@collectLatest
                 when (ts) {
                     TransportState.Connected -> if (_state.value != EngineState.Ready) {
-                        launchHandshake()
+                        handshake(attached)
                     }
-                    TransportState.Disconnected, TransportState.Error -> {
-                        if (_state.value != EngineState.Detached) {
+                    TransportState.Disconnected, TransportState.Error, TransportState.Connecting -> {
+                        clearCustomVars(attached)
+                        if (attachment.value === attached) {
                             _state.value = EngineState.Connecting
                         }
                     }
-                    TransportState.Connecting -> _state.value = EngineState.Connecting
                 }
             }
         }
@@ -494,7 +513,8 @@ class MeshCoreEngine(
         rxJob?.cancel(); rxJob = null
         stateJob?.cancel(); stateJob = null
         contactRefreshJob?.cancel(); contactRefreshJob = null
-        transport = null
+        attachment.getAndUpdate { null }?.let(::clearCustomVars)
+        _customVars.value = emptyMap()
         _state.value = EngineState.Detached
         _plaintextLink.value = false
         syncingContacts = null
@@ -503,13 +523,12 @@ class MeshCoreEngine(
         // The next radio's saved scope is its own.
         _radioDefaultScope.value = RadioDefaultScope.NotRead
         contactRefreshJob?.cancel(); contactRefreshJob = null
-        drainingQueue = false
         // The next radio's slots are unknown until we read them, even
         // if the last one's are still sitting in _channels.
         channelsEverSynced = false
     }
 
-    private fun launchHandshake() = scope.launch {
+    private suspend fun handshake(attached: Attachment): Unit = coroutineScope {
         _state.value = EngineState.Handshaking
         try {
             // APP_START → SELF_INFO is the session handshake; retry a few
@@ -524,7 +543,7 @@ class MeshCoreEngine(
             if (self == null) {
                 log("Handshake failed: no SELF_INFO")
                 _state.value = EngineState.Connecting
-                return@launch
+                return@coroutineScope
             }
             _selfInfo.value = self
 
@@ -549,21 +568,33 @@ class MeshCoreEngine(
                 }
             }
 
+            if (attachment.value !== attached || attached.transport.state.value != TransportState.Connected) {
+                return@coroutineScope
+            }
+            val session = RadioNotificationSession(attached.transport)
+            attached.session.value = session
+            if (attachment.value !== attached) return@coroutineScope
             _state.value = EngineState.Ready
+            launch {
+                for (signal in session.messagesWaiting) drainMessageQueue(session)
+            }
 
             // Initial syncs (serialized by the command mutex anyway).
             syncChannels()
             syncContacts()
             startPeriodicContactRefresh()
             refreshBattery()
-            requestCustomVars()
+            requestCustomVars(session)
             requestAutoAddConfig()
             requestDefaultFloodScope()
             scopedSendMutex.withLock { settleFloodScopeOnConnect() }
-            drainMessageQueue()
+            session.messagesWaiting.trySend(Unit)
+        } catch (c: CancellationException) {
+            throw c
         } catch (t: Throwable) {
             log("Handshake error: ${t.message}")
-            _state.value = EngineState.Connecting
+            clearCustomVars(attached)
+            if (attachment.value === attached) _state.value = EngineState.Connecting
         }
     }
 
@@ -582,19 +613,27 @@ class MeshCoreEngine(
         predicate: (DeviceEvent) -> Boolean,
     ): DeviceEvent? = commandMutex.withLock {
         val t = transport ?: return null
-        coroutineScope {
-            // Subscribe BEFORE sending (UNDISPATCHED) — otherwise a fast
-            // response can land between send() and first() and be lost
-            // (SharedFlow has no replay).
-            val waiter = async(start = CoroutineStart.UNDISPATCHED) {
-                withTimeoutOrNull(timeoutMs) {
-                    _events.first { predicate(it) || it is DeviceEvent.Err }
-                }
+        sendAndAwaitLocked(t, frame, timeoutMs, predicate = predicate)
+    }
+
+    private suspend fun sendAndAwaitLocked(
+        t: Transport,
+        frame: ByteArray,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        replies: SharedFlow<DeviceEvent> = _events,
+        predicate: (DeviceEvent) -> Boolean,
+    ): DeviceEvent? = coroutineScope {
+        // Subscribe BEFORE sending (UNDISPATCHED) — otherwise a fast
+        // response can land between send() and first() and be lost
+        // (SharedFlow has no replay).
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(timeoutMs) {
+                replies.first { predicate(it) || it is DeviceEvent.Err }
             }
-            logFrame("TX", frame)
-            t.send(frame)
-            waiter.await()
         }
+        logFrame("TX", frame)
+        t.send(frame)
+        waiter.await()
     }
 
     /** Fire-and-forget send (no response expected / caller listens itself). */
@@ -637,12 +676,11 @@ class MeshCoreEngine(
     // Event dispatch
     // ------------------------------------------------------------------
 
-    private suspend fun handleEvent(event: DeviceEvent) {
+    private suspend fun handleEvent(event: DeviceEvent, session: RadioNotificationSession?) {
         when (event) {
             is DeviceEvent.SelfInfoReceived -> _selfInfo.value = event.info
             is DeviceEvent.DeviceInfoReceived -> _deviceInfo.value = event.info
             is DeviceEvent.BatteryAndStorageReceived -> _battery.value = event.info
-            is DeviceEvent.CustomVars -> _customVars.value = event.vars
             is DeviceEvent.AutoAddConfig -> _autoAddFlags.value = event.flags
 
             is DeviceEvent.ContactsStart -> {
@@ -715,7 +753,7 @@ class MeshCoreEngine(
                 MeshEvent.MessageDelivered(event.ackHash, event.tripMs),
             )
 
-            is DeviceEvent.MessageWaiting -> drainMessageQueue()
+            is DeviceEvent.MessageWaiting -> session?.messagesWaiting?.trySend(Unit)
 
             is DeviceEvent.ContactMessage -> {
                 val prefixHex = event.senderPrefix.toHex()
@@ -1341,32 +1379,69 @@ class MeshCoreEngine(
     @kotlin.concurrent.Volatile
     private var channelsEverSynced = false
 
-    private fun drainMessageQueue() {
-        if (drainingQueue) return
-        drainingQueue = true
-        scope.launch {
-            try {
-                var guard = 0
-                while (isReady && guard++ < 200) {
-                    val ev = sendAndAwait(Frames.syncNextMessage()) {
-                        it is DeviceEvent.ContactMessage ||
-                            it is DeviceEvent.ChannelMessage ||
-                            it is DeviceEvent.NoMoreMessages
+    private suspend fun drainMessageQueue(session: RadioNotificationSession) {
+        try {
+            // A full firmware queue holds up to 256 entries. Allow for the
+            // last NO_MORE_MESSAGES reply, while bounding a single drain.
+            repeat(MAX_QUEUED_MESSAGES + 1) { index ->
+                val event = commandMutex.withLock {
+                    if (!isCurrent(session)) return
+                    sendAndAwaitLocked(session.transport, Frames.syncNextMessage(), replies = session.replies) {
+                        it.isQueuedMessage() || it is DeviceEvent.NoMoreMessages
                     }
-                    if (ev !is DeviceEvent.ContactMessage && ev !is DeviceEvent.ChannelMessage) break
                 }
-            } finally {
-                drainingQueue = false
+                if (!event.isQueuedMessage()) return
+                // Other commands can acquire the mutex between reads.
+                if ((index + 1) % MESSAGE_DRAIN_BATCH_SIZE == 0) yield()
             }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Exception) {
+            log("Message queue read failed: ${t.message}")
         }
     }
+
+    private fun DeviceEvent?.isQueuedMessage(): Boolean =
+        this is DeviceEvent.ContactMessage || this is DeviceEvent.ChannelMessage || this is DeviceEvent.ChannelDatagram
 
     suspend fun refreshBattery() {
         sendAndAwait(Frames.getBattAndStorage()) { it is DeviceEvent.BatteryAndStorageReceived }
     }
 
     suspend fun requestCustomVars() {
-        sendAndAwait(Frames.getCustomVars()) { it is DeviceEvent.CustomVars }
+        currentRadioNotificationSession?.let { requestCustomVars(it) }
+    }
+
+    suspend fun requestCustomVars(session: RadioNotificationSession) {
+        commandMutex.withLock { readCustomVarsLocked(session) }
+    }
+
+    private fun clearCustomVars(attached: Attachment) {
+        val session = attached.session.getAndUpdate { null }
+        session?.messagesWaiting?.close()
+        session?.reportedSettings?.value = RadioNotificationSettings()
+        if (attachment.value === attached) _customVars.value = emptyMap()
+    }
+
+    private fun isCurrent(session: RadioNotificationSession): Boolean =
+        currentRadioNotificationSession === session &&
+            session.transport.state.value == TransportState.Connected &&
+            isReady
+
+    private suspend fun readCustomVarsLocked(session: RadioNotificationSession): RadioNotificationSettings? {
+        if (!isCurrent(session)) return null
+        val event = try {
+            sendAndAwaitLocked(session.transport, Frames.getCustomVars(), replies = session.replies) {
+                it is DeviceEvent.CustomVars
+            } as? DeviceEvent.CustomVars
+        } catch (t: Throwable) {
+            session.reportedSettings.value = RadioNotificationSettings()
+            throw t
+        }
+        if (!isCurrent(session)) return null
+        _customVars.value = event?.vars.orEmpty()
+        session.reportedSettings.value = event?.radioNotifications ?: RadioNotificationSettings()
+        return event?.radioNotifications
     }
 
     // ------------------------------------------------------------------
@@ -2990,9 +3065,46 @@ class MeshCoreEngine(
 
     /** Write a custom var ("key:value", e.g. "gps:1"), then re-read all. */
     suspend fun setCustomVar(keyValue: String): Boolean {
-        val ok = sendAndAwait(Frames.setCustomVar(keyValue)) { it is DeviceEvent.Ok } is DeviceEvent.Ok
-        if (ok) requestCustomVars()
-        return ok
+        val session = currentRadioNotificationSession ?: return false
+        val key = keyValue.substringBefore(':').trim()
+        if (RadioNotification.entries.any { it.variable == key }) return false
+        return commandMutex.withLock {
+            if (!isCurrent(session)) return@withLock false
+            val ok = sendAndAwaitLocked(session.transport, Frames.setCustomVar(keyValue), replies = session.replies) {
+                it is DeviceEvent.Ok
+            } is DeviceEvent.Ok
+            if (ok) readCustomVarsLocked(session)
+            ok && isCurrent(session)
+        }
+    }
+
+    /** Changes one advertised hardware setting and confirms it with a fresh local read. */
+    suspend fun setRadioNotification(
+        session: RadioNotificationSession,
+        notification: RadioNotification,
+        enabled: Boolean,
+    ): Boolean {
+        if (!isCurrent(session) || !session.saving.compareAndSet(expect = false, update = true)) return false
+        try {
+            return commandMutex.withLock {
+                if (!isCurrent(session)) return@withLock false
+                val current = session.settings.value[notification] ?: return@withLock false
+                if (current == enabled) return@withLock true
+                val value = if (enabled) "1" else "0"
+                val acknowledged = sendAndAwaitLocked(
+                    session.transport,
+                    Frames.setCustomVar("${notification.variable}:$value"),
+                    replies = session.replies,
+                ) { it is DeviceEvent.Ok } is DeviceEvent.Ok
+                val confirmed = readCustomVarsLocked(session)
+                acknowledged && confirmed?.get(notification) == enabled
+            }
+        } catch (t: Throwable) {
+            session.reportedSettings.value = RadioNotificationSettings()
+            throw t
+        } finally {
+            session.saving.value = false
+        }
     }
 
     /** Escape hatch for commands without a 1:1 wrapper (e.g. contact
@@ -3027,6 +3139,8 @@ class MeshCoreEngine(
         const val PERMISSION_ADMIN = 1
 
         private const val DEFAULT_TIMEOUT_MS = 6_000L
+        private const val MAX_QUEUED_MESSAGES = 256
+        private const val MESSAGE_DRAIN_BATCH_SIZE = 32
 
         // Floor and ceiling on the radio's own login estimate. The floor
         // covers a suspiciously small estimate on a 0-hop link; the
