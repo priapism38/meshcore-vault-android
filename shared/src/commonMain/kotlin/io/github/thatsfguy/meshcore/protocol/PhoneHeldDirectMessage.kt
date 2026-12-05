@@ -61,15 +61,15 @@ class PhoneHeldDirectMessagePacket private constructor(
                 val tag = crypto.hmacSha256(secret, encrypted)
                 mac = tag
                 check(tag.size == 32) { "Unexpected HMAC size" }
-                val raw = ByteArray(DM_PREFIX_BYTES + encrypted.size)
+                val raw = ByteArray(PHONE_HELD_DM_PREFIX_BYTES + encrypted.size)
                 raw[0] = ZERO_HOP_DM_HEADER.toByte()
                 raw[1] = 0 // one-byte path hashes, zero hops
                 raw[2] = peer[0] // MeshCore identity hash is the public-key prefix
                 raw[3] = publicKey[0]
                 raw[4] = tag[0]
                 raw[5] = tag[1]
-                encrypted.copyInto(raw, destinationOffset = DM_PREFIX_BYTES)
-                check(raw.size <= MAX_DM_PACKET_BYTES) { "Encoded packet exceeds the bounded transport" }
+                encrypted.copyInto(raw, destinationOffset = PHONE_HELD_DM_PREFIX_BYTES)
+                check(raw.size <= PHONE_HELD_DM_MAX_PACKET_BYTES) { "Encoded packet exceeds the bounded transport" }
                 return PhoneHeldDirectMessagePacket(raw)
             } finally {
                 textBytes.fill(0)
@@ -88,7 +88,8 @@ class PhoneHeldDirectMessagePacket private constructor(
  * supplied authenticated full peer key. The symmetric MAC covers ciphertext
  * only: outer addresses can be swapped to reflect one's own ciphertext, so
  * this result cannot prove sender direction. The timestamp is an untrusted clock;
- * this bounded codec provides no freshness, replay protection, ACKs or retries.
+ * the wire codec itself provides no freshness, replay protection, ACKs or retries.
+ * [PhoneHeldIdentitySession] adds bounded, process-local duplicate/reflection rejection.
  * Static-key MeshCore DMs retain their short-MAC and forward-secrecy limitations.
  */
 data class PhoneHeldDirectMessage(val timestamp: Long, val text: String) {
@@ -108,8 +109,8 @@ internal object PhoneHeldDirectMessages {
         if (!crypto.supportsMeshCoreKeyAgreement || seed.size != 32 || publicKey.size != 32 ||
             authenticatedPeerPublicKey.size != 32
         ) return null
-        if (encodedPacket.size !in (DM_PREFIX_BYTES + 16)..MAX_DM_PACKET_BYTES ||
-            (encodedPacket.size - DM_PREFIX_BYTES) % 16 != 0
+        if (encodedPacket.size !in PHONE_HELD_DM_MIN_PACKET_BYTES..PHONE_HELD_DM_MAX_PACKET_BYTES ||
+            (encodedPacket.size - PHONE_HELD_DM_PREFIX_BYTES) % 16 != 0
         ) return null
         val raw = encodedPacket.copyOf()
         val peer = authenticatedPeerPublicKey.copyOf()
@@ -118,7 +119,7 @@ internal object PhoneHeldDirectMessages {
         if (raw[0].toInt() != ZERO_HOP_DM_HEADER || raw[1] != 0.toByte() ||
             raw[2] != publicKey[0] || raw[3] != peer[0]
         ) return null
-        val ciphertext = raw.copyOfRange(DM_PREFIX_BYTES, raw.size)
+        val ciphertext = raw.copyOfRange(PHONE_HELD_DM_PREFIX_BYTES, raw.size)
         var shared: ByteArray? = null
         var aesKey: ByteArray? = null
         var mac: ByteArray? = null
@@ -165,7 +166,9 @@ internal object PhoneHeldDirectMessages {
 }
 
 private const val ZERO_HOP_DM_HEADER = 0x0a // v0 | TXT_MSG (2 << 2) | direct (2)
-private const val DM_PREFIX_BYTES = 6 // header, path length, dest, src, MAC x2
+internal const val PHONE_HELD_DM_AUTHENTICATED_BODY_OFFSET = 4 // MAC x2, then ciphertext
+internal const val PHONE_HELD_DM_PREFIX_BYTES = 6 // header, path length, dest, src, MAC x2
+internal const val PHONE_HELD_DM_MIN_PACKET_BYTES = PHONE_HELD_DM_PREFIX_BYTES + 16
 // 5+155 plaintext bytes -> 160 ciphertext -> 166 raw -> 169 raw-RX bytes.
 // Fits both wrappers under the fork's conservative 172-byte frame allowance.
-private const val MAX_DM_PACKET_BYTES = 166
+internal const val PHONE_HELD_DM_MAX_PACKET_BYTES = 166

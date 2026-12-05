@@ -2,6 +2,10 @@ package io.github.thatsfguy.meshcore.protocol
 
 import io.github.thatsfguy.meshcore.crypto.CryptoProvider
 import io.github.thatsfguy.meshcore.platform.AndroidCryptoProvider
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -114,10 +118,8 @@ class PhoneHeldDirectMessageTest {
             ))
             assertEquals(-2.0, received.snr)
             assertEquals(-60, received.rssi)
-            assertEquals(
-                PhoneHeldDirectMessage(0x01020304, "hello MeshCore 🔐"),
-                bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), received.packet),
-            )
+            val decoded = assertNotNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), received.packet))
+            assertEquals(PhoneHeldDirectMessage(0x01020304, "hello MeshCore 🔐"), decoded)
             // Reverse oracle vector also covers an unsigned timestamp's high bit.
             val reply = bob.buildZeroHopDirectMessage(hex(ALICE_PUBLIC), "reply ✓", 0xffff_ffffL)
             assertContentEquals(hex(BOB_TO_ALICE), reply.encodedBytes())
@@ -127,9 +129,7 @@ class PhoneHeldDirectMessageTest {
             )
             outbound.encodedBytes().fill(0)
             assertContentEquals(hex(ALICE_TO_BOB), outbound.encodedBytes())
-            assertFalse(assertNotNull(bob.decryptZeroHopDirectMessage(
-                hex(ALICE_PUBLIC), hex(ALICE_TO_BOB),
-            )).toString().contains("hello"))
+            assertFalse(decoded.toString().contains("hello"))
         } finally {
             alice.revoke()
             bob.revoke()
@@ -289,7 +289,9 @@ class PhoneHeldDirectMessageTest {
                 provider.assertCleared()
             }
             provider.failAt = "decrypt"
-            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+            val different = alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "different", 2)
+            provider.assertCleared()
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), different.encodedBytes()))
             provider.assertCleared()
             provider.failAt = ""
             assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), sealForBob(plain(hex("c0af")))))
@@ -333,20 +335,187 @@ class PhoneHeldDirectMessageTest {
     }
 
     @Test
-    fun legacyMacDoesNotEstablishDirectionOrPreventReplay() {
+    fun addressSwappedReflectionOfMintedCiphertextIsRejected() {
         val alice = session(ALICE_SEED)
         try {
-            // The shared secret is symmetric and only ciphertext is MACed.
-            // Swapping unauthenticated one-byte addresses reflects Alice's own
-            // outbound ciphertext. This is an explicit legacy protocol limit.
-            val reflected = hex(ALICE_TO_BOB).also { it[2] = hex(ALICE_PUBLIC)[0]; it[3] = hex(BOB_PUBLIC)[0] }
-            repeat(2) {
-                assertEquals(PhoneHeldDirectMessage(0x01020304, "hello MeshCore 🔐"),
-                    alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), reflected))
-            }
+            val outbound = alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "hello MeshCore 🔐", 0x01020304)
+            assertContentEquals(hex(ALICE_TO_BOB), outbound.encodedBytes())
+            val reflected = reflectToAlice(outbound)
+            repeat(2) { assertNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), reflected)) }
+            // A distinct valid inbound message still succeeds and is then remembered.
+            assertNotNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
+            assertNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
         } finally {
             alice.revoke()
         }
+    }
+
+    @Test
+    fun exactInboundReplayIsRejectedWithoutDecryptingAgain() {
+        val provider = TrackingCrypto()
+        val bob = session(BOB_SEED, provider)
+        try {
+            assertNotNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+            assertEquals(1, provider.decryptCalls)
+            repeat(2) { assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB))) }
+            assertEquals(1, provider.decryptCalls)
+            provider.assertCleared()
+        } finally {
+            bob.revoke()
+        }
+    }
+
+    @Test
+    fun simultaneousDuplicatesReleasePlaintextOnlyOnce() {
+        val firstAgreementEntered = CountDownLatch(1)
+        val releaseFirstAgreement = CountDownLatch(1)
+        val agreementCalls = AtomicInteger()
+        val provider = object : CryptoProvider by crypto {
+            override fun meshCoreSharedSecret(seed: ByteArray, peerPublicKey: ByteArray): ByteArray? {
+                if (agreementCalls.incrementAndGet() == 1) {
+                    firstAgreementEntered.countDown()
+                    check(releaseFirstAgreement.await(5, TimeUnit.SECONDS)) {
+                        "timed out waiting to release the first agreement"
+                    }
+                }
+                return crypto.meshCoreSharedSecret(seed, peerPublicKey)
+            }
+        }
+        val bob = session(BOB_SEED, provider)
+        val executor = Executors.newFixedThreadPool(2)
+        val callersReady = CountDownLatch(2)
+        try {
+            val results = List(2) {
+                executor.submit<PhoneHeldDirectMessage?> {
+                    callersReady.countDown()
+                    check(callersReady.await(5, TimeUnit.SECONDS)) { "duplicate caller was not ready" }
+                    bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB))
+                }
+            }
+            assertTrue(firstAgreementEntered.await(5, TimeUnit.SECONDS))
+            releaseFirstAgreement.countDown()
+            assertEquals(1, results.count { it.get(5, TimeUnit.SECONDS) != null })
+            assertEquals(1, agreementCalls.get())
+        } finally {
+            releaseFirstAgreement.countDown()
+            executor.shutdownNow()
+            bob.revoke()
+        }
+    }
+
+    @Test
+    fun fingerprintProviderFailureIsFailClosedWithoutPoisoningHistory() {
+        var failFingerprint = true
+        val provider = object : CryptoProvider by crypto {
+            override fun sha256(data: ByteArray): ByteArray {
+                if (failFingerprint) throw IllegalStateException("simulated fingerprint failure")
+                return crypto.sha256(data)
+            }
+        }
+        val bob = session(BOB_SEED, provider)
+        try {
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+            failFingerprint = false
+            assertNotNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+        } finally {
+            bob.revoke()
+        }
+    }
+
+    @Test
+    fun fingerprintIncludesTheFullPeerKeyRatherThanItsAddressPrefix() {
+        // Deliberately equal test agreement results isolate the cache's peer-key binding.
+        // Both distinct, valid full public keys also share the same one-byte address.
+        val otherPeer = hex("039cc6f78de10517437082286798a3ce2e7ec4671f4a06db2e743fa3127aef6d")
+        val provider = object : CryptoProvider by crypto {
+            override fun meshCoreSharedSecret(seed: ByteArray, peerPublicKey: ByteArray): ByteArray = hex(SHARED)
+        }
+        val bob = session(BOB_SEED, provider)
+        try {
+            assertNotNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+            assertNotNull(bob.decryptZeroHopDirectMessage(otherPeer, hex(ALICE_TO_BOB)))
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), hex(ALICE_TO_BOB)))
+            assertNull(bob.decryptZeroHopDirectMessage(otherPeer, hex(ALICE_TO_BOB)))
+        } finally {
+            bob.revoke()
+        }
+    }
+
+    @Test
+    fun inboundAndOutboundShareOne128EntryFifoWithoutDuplicateRefresh() {
+        val alice = session(ALICE_SEED)
+        try {
+            assertNotNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
+            val oldestOutbound = alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "cache", 0)
+            for (timestamp in 1L..126L) alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "cache", timestamp)
+            // 128 distinct entries: neither a replay nor a duplicate build refreshes FIFO order.
+            assertNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
+            alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "cache", 0)
+            alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "cache", 127)
+            assertNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), reflectToAlice(oldestOutbound)))
+            // The 129th distinct entry evicted only the first inbound fingerprint.
+            assertNotNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
+            // Accepting that evicted inbound message in turn evicts the oldest outbound entry.
+            assertNotNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), reflectToAlice(oldestOutbound)))
+            assertNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), reflectToAlice(oldestOutbound)))
+        } finally {
+            alice.revoke()
+        }
+    }
+
+    @Test
+    fun malformedPacketsNeitherPoisonNorEvictTheReplayHistory() {
+        val bob = session(BOB_SEED)
+        try {
+            val valid = hex(ALICE_TO_BOB)
+            // Identical fingerprint, but invalid outer envelope: do not remember it.
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), valid.copyOf().also { it[0] = 0x12 }))
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), valid.copyOf().also { it[4] = 0 }))
+            assertNotNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), valid))
+            repeat(129) { index ->
+                val malformed = plain(byteArrayOf('x'.code.toByte())).also {
+                    it[0] = index.toByte()
+                    it[4] = 1 // Valid MAC, unsupported attempt; complete plaintext parsing must fail.
+                }
+                assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), sealForBob(malformed)))
+            }
+            assertNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), valid))
+            assertNotNull(bob.decryptZeroHopDirectMessage(hex(ALICE_PUBLIC), sealForBob(plain(byteArrayOf(0x78)))))
+        } finally {
+            bob.revoke()
+        }
+    }
+
+    @Test
+    fun revokeClearsRememberedFingerprintsAndDisablesReplayOperations() {
+        val fingerprints = mutableListOf<ByteArray>()
+        val provider = object : CryptoProvider by crypto {
+            override fun sha256(data: ByteArray): ByteArray = crypto.sha256(data).also { fingerprints += it }
+        }
+        val alice = session(ALICE_SEED, provider)
+        alice.buildZeroHopDirectMessage(hex(BOB_PUBLIC), "outbound", 1)
+        assertNotNull(alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
+        assertEquals(2, fingerprints.size)
+        assertTrue(fingerprints.all { bytes -> bytes.any { it != 0.toByte() } })
+        alice.revoke()
+        alice.revoke()
+        assertTrue(fingerprints.all { bytes -> bytes.all { it == 0.toByte() } })
+        assertFailsWith<IllegalStateException> {
+            alice.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE))
+        }
+        // A new session has no durable history, even if a test supplies the same seed.
+        val restarted = session(ALICE_SEED)
+        try {
+            assertNotNull(restarted.decryptZeroHopDirectMessage(hex(BOB_PUBLIC), hex(BOB_TO_ALICE)))
+        } finally {
+            restarted.revoke()
+        }
+    }
+
+    private fun reflectToAlice(packet: PhoneHeldDirectMessagePacket): ByteArray = packet.encodedBytes().also {
+        it[2] = hex(ALICE_PUBLIC)[0]
+        it[3] = hex(BOB_PUBLIC)[0]
     }
 
     private inner class TrackingCrypto : CryptoProvider by crypto {

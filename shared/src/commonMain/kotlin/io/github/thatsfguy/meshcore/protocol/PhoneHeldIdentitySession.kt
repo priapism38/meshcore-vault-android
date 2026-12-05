@@ -61,6 +61,9 @@ class PhoneHeldAdvertPacket private constructor(private val encoded: ByteArray) 
  *
  * Revocation and cryptographic operations serialize. Previously minted public adverts and
  * ciphertext remain public packet data; revocation cannot retract copies already handed out.
+ * The latest 128 distinct outbound or accepted inbound DMs are remembered in this session
+ * to reject exact replays and address-swapped reflections. Eviction or process death loses
+ * that protection; the legacy MAC still cannot establish sender direction or freshness.
  * This object does not attach to a radio, send a frame, or enable a product mode.
  */
 class PhoneHeldIdentitySession private constructor(
@@ -69,6 +72,7 @@ class PhoneHeldIdentitySession private constructor(
     private val identityPublicKey: ByteArray,
 ) {
     private val monitor = SynchronizedObject()
+    private val seenDirectMessages = ArrayDeque<ByteArray>(DM_HISTORY_LIMIT)
 
     /** Public information only; callers cannot mutate the session's identity. */
     val publicKey: ByteArray get() = identityPublicKey.copyOf()
@@ -84,30 +88,77 @@ class PhoneHeldIdentitySession private constructor(
         timestamp: Long,
         attempt: Int = 0,
     ): PhoneHeldDirectMessagePacket = synchronized(monitor) {
-        PhoneHeldDirectMessagePacket.encrypt(
-            crypto, activeSeed(), identityPublicKey, authenticatedPeerPublicKey, text, timestamp, attempt,
+        val active = activeSeed()
+        require(authenticatedPeerPublicKey.size == 32) { "A full authenticated peer key is required" }
+        val peer = authenticatedPeerPublicKey.copyOf()
+        val packet = PhoneHeldDirectMessagePacket.encrypt(
+            crypto, active, identityPublicKey, peer, text, timestamp, attempt,
         )
+        rememberDirectMessage(directMessageFingerprint(peer, packet.encodedBytes()))
+        packet
     }
 
-    /** Malformed, unsupported or unauthenticated packets return null; a revoked session throws. */
+    /** Malformed, unauthenticated or recently seen packets return null; a revoked session throws. */
     fun decryptZeroHopDirectMessage(
         authenticatedPeerPublicKey: ByteArray,
         encodedPacket: ByteArray,
     ): PhoneHeldDirectMessage? = synchronized(monitor) {
-        PhoneHeldDirectMessages.decrypt(
-            crypto, activeSeed(), identityPublicKey, authenticatedPeerPublicKey, encodedPacket,
-        )
+        val active = activeSeed()
+        // Bound all caller-controlled copies before hashing or invoking the codec.
+        if (authenticatedPeerPublicKey.size != 32 ||
+            encodedPacket.size !in PHONE_HELD_DM_MIN_PACKET_BYTES..PHONE_HELD_DM_MAX_PACKET_BYTES ||
+            (encodedPacket.size - PHONE_HELD_DM_PREFIX_BYTES) % 16 != 0
+        ) return@synchronized null
+        val peer = authenticatedPeerPublicKey.copyOf()
+        val packet = encodedPacket.copyOf()
+        val fingerprint = try {
+            directMessageFingerprint(peer, packet)
+        } catch (_: Exception) {
+            return@synchronized null
+        }
+        if (seenDirectMessages.any { it.contentEquals(fingerprint) }) {
+            fingerprint.fill(0)
+            return@synchronized null
+        }
+        val message = PhoneHeldDirectMessages.decrypt(crypto, active, identityPublicKey, peer, packet)
+        if (message == null) fingerprint.fill(0) else rememberDirectMessage(fingerprint)
+        message
     }
 
     /** Idempotent; prevents further crypto operations and best-effort clears the owned seed. */
     fun revoke() = synchronized(monitor) {
         seed?.fill(0)
         seed = null
+        seenDirectMessages.forEach { it.fill(0) }
+        seenDirectMessages.clear()
     }
 
     private fun activeSeed(): ByteArray = checkNotNull(seed) { "phone identity session is revoked" }
 
+    /** Fixed full-key prefix plus MAC/ciphertext; swappable outer addresses are excluded. */
+    private fun directMessageFingerprint(peer: ByteArray, packet: ByteArray): ByteArray {
+        val input = ByteArray(32 + packet.size - PHONE_HELD_DM_AUTHENTICATED_BODY_OFFSET)
+        peer.copyInto(input)
+        packet.copyInto(input, destinationOffset = 32, startIndex = PHONE_HELD_DM_AUTHENTICATED_BODY_OFFSET)
+        return crypto.sha256(input).also {
+            check(it.size == 32) { "Unexpected fingerprint size" }
+        }
+    }
+
+    /** Called only under monitor, after successful encryption or complete authenticated parsing. */
+    private fun rememberDirectMessage(fingerprint: ByteArray) {
+        // Repeated outbound builds do not extend an entry's FIFO lifetime.
+        if (seenDirectMessages.any { it.contentEquals(fingerprint) }) {
+            fingerprint.fill(0)
+            return
+        }
+        if (seenDirectMessages.size == DM_HISTORY_LIMIT) seenDirectMessages.removeFirst().fill(0)
+        seenDirectMessages.addLast(fingerprint)
+    }
+
     companion object {
+        private const val DM_HISTORY_LIMIT = 128
+
         /** Disabled by default; only a new CSPRNG identity can enter this session. */
         internal fun createOptIn(crypto: CryptoProvider, optedIn: Boolean = false): PhoneHeldIdentitySession {
             require(optedIn) { "phone-held identity research requires explicit opt-in" }
