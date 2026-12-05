@@ -187,9 +187,39 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("Official compatibility paths changed:", body)
 
-    def test_official_incomplete_or_rewritten_comparisons_fail_closed(self):
+    def test_capped_official_comparison_reports_stable_release_and_requires_review(self):
+        files = [{"filename": f"other/{index}.md", "status": "modified"} for index in range(300)]
+        for tag in (monitor.KNOWN_COMPANION, "companion-v1.19.0"):
+            with self.subTest(tag=tag):
+                api = fixture(official_head=OFFICIAL_HEAD, official_files=files)
+                api.responses[f"/repos/{monitor.FIRMWARE}/releases?per_page=100&page=1"] = [release(tag)]
+                code, body = self.run_main(api)
+                self.assertEqual(code, 1)
+                self.assertIn("Review required: official compatibility path coverage is incomplete", body)
+                self.assertIn("300-file limit", body)
+                self.assertIn(f"Latest stable companion: [{tag}]", body)
+                self.assertIn(f"Known companion baseline: `{monitor.KNOWN_COMPANION}`", body)
+                self.assertNotIn("outside the tracked compatibility paths", body)
+                self.assertNotIn("No tracked compatibility or release drift", body)
+
+    def test_capped_official_comparison_reports_validated_compatibility_paths(self):
+        files = [{"filename": f"other/{index}.md", "status": "modified"} for index in range(299)]
+        files.append({"filename": "docs/companion_protocol.md", "status": "modified"})
+        api = fixture(official_head=OFFICIAL_HEAD, official_files=files)
+        code, body = self.run_main(api)
+        self.assertEqual(code, 1)
+        self.assertIn("official compatibility path coverage is incomplete", body)
+        self.assertIn("Official compatibility paths changed: companion protocol.", body)
+
+        files[-1]["status"] = "renamed"
+        code, body = self.run_main(api)
+        self.assertEqual(code, 1)
+        self.assertIn("no complete observation", body)
+        self.assertNotIn("Latest stable companion", body)
+
+    def test_official_invalid_or_rewritten_comparisons_fail_closed(self):
         cases = [
-            {"files": [{"filename": "README.md", "status": "modified"}] * 300},
+            {"files": [{"filename": "README.md", "status": "modified"}] * 301},
             {"status": "diverged"}, {"status": "behind"},
             {"merge_base_commit": {"sha": "d" * 40}}, {"ahead_by": 2},
             {"files": None}, {"files": [{}]}, {"files": [{"filename": "README.md"}]},

@@ -19,6 +19,7 @@ REVIEWED_ANDROID = "android-v0.11.7"
 KNOWN_COMPANION = "companion-v1.18.0"
 REVIEWED_OFFICIAL = "81dbae592ffad40b4212bc0b37e82b38da08f4bc"
 MAX_PAGES = 100
+COMPARE_FILE_LIMIT = 300
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -125,8 +126,8 @@ def observe_official(api):
             or (status == "identical" and commits != 0)):
         raise ValueError("Official history cannot be compared to reviewed baseline")
     files = comparison["files"]
-    if not isinstance(files, list) or len(files) >= 300:
-        raise ValueError("Official comparison path coverage is incomplete")
+    if not isinstance(files, list) or len(files) > COMPARE_FILE_LIMIT:
+        raise ValueError("Invalid official comparison file list")
     categories = set()
     for file in files:
         if not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not file["filename"]:
@@ -144,7 +145,8 @@ def observe_official(api):
             categories.update(official_categories(name))
     if status == "identical" and files:
         raise ValueError("Official identical comparison contains changed files")
-    return {"head": head, "commits": commits, "categories": sorted(categories)}
+    return {"head": head, "commits": commits, "categories": sorted(categories),
+            "files_capped": len(files) == COMPARE_FILE_LIMIT}
 
 
 def observe(api):
@@ -163,27 +165,34 @@ def observe(api):
                    ("build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat")
                    for name in names)
     return {"head": head, "status": status, "commits": int(comparison["total_commits"]),
-            "relevant": relevant, "files_capped": len(files) >= 300,
+            "relevant": relevant, "files_capped": len(files) >= COMPARE_FILE_LIMIT,
             "android": stable_release(api, APP, "android-v"),
             "companion": stable_release(api, FIRMWARE, "companion-v"),
             "official": observe_official(api)}
 
 
 def drift(observation):
+    official = observation["official"]
     return (observation["head"] != REVIEWED_COMMIT
             or observation["android"] != REVIEWED_ANDROID
             or observation["companion"] != KNOWN_COMPANION
-            or bool(observation["official"]["categories"]))
+            or bool(official["categories"])
+            or official["files_capped"])
 
 
 def report(observation):
     # Only validated SHAs and strict version tags enter Markdown. Never include
     # upstream titles, bodies, authors, filenames or API-supplied URLs.
     head = observation["head"]
-    pending = drift(observation)
+    official = observation["official"]
+    if official["files_capped"]:
+        status = "**Review required: official compatibility path coverage is incomplete.**"
+    elif drift(observation):
+        status = "**Review required: upstream drift detected.**"
+    else:
+        status = "No tracked compatibility or release drift was detected."
     lines = ["## Upstream drift monitor", "",
-             "**Review required: upstream drift detected.**" if pending else
-             "No tracked compatibility or release drift was detected.", "",
+             status, "",
              f"Reviewed Android baseline: `{REVIEWED_COMMIT}` / `{REVIEWED_ANDROID}`.",
              f"Known companion baseline: `{KNOWN_COMPANION}`.", "",
              f"App main: [{head[:12]}](https://github.com/{APP}/commit/{head})",
@@ -197,17 +206,19 @@ def report(observation):
         lines.append("No Android/shared/build paths were identified in the returned comparison; inspect main drift manually.")
     if observation["files_capped"]:
         lines.append("GitHub returned its 300-file comparison limit; path coverage is incomplete. Inspect manually.")
-    official = observation["official"]
     official_head = official["head"]
     lines += ["", f"Reviewed official compatibility baseline: `{REVIEWED_OFFICIAL}`.",
               f"[Compare official compatibility baseline to main](https://github.com/{FIRMWARE}/compare/{REVIEWED_OFFICIAL}...{official_head})",
               f"Official main commits ahead of the reviewed baseline: {official['commits']}."]
+    if official["files_capped"]:
+        lines.append("GitHub returned its 300-file limit for the official comparison. Inspect manually.")
     if official["categories"]:
         lines.append("Official compatibility paths changed: " + ", ".join(official["categories"]) + ".")
-    elif official_head != REVIEWED_OFFICIAL:
-        lines.append("Official main changed outside the tracked compatibility paths.")
-    else:
-        lines.append("Official main matches the reviewed compatibility baseline.")
+    elif not official["files_capped"]:
+        if official_head != REVIEWED_OFFICIAL:
+            lines.append("Official main changed outside the tracked compatibility paths.")
+        else:
+            lines.append("Official main matches the reviewed compatibility baseline.")
     for key, label, repo in (("android", "Latest stable Android", APP),
                              ("companion", "Latest stable companion", FIRMWARE)):
         tag = observation[key]
